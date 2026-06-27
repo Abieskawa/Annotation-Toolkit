@@ -3,6 +3,7 @@
 import argparse
 import gzip
 import math
+import os
 import re
 import shutil
 import subprocess
@@ -10,13 +11,40 @@ import sys
 from pathlib import Path
 
 
-def check_tool(tool):
+def make_env_cmd(cmd, env_name, conda_exe):
     """
-    Check whether an external command exists in PATH.
-    Example: STAR, stringtie, FEELnc_filter.pl.
+    Wrap a command so it runs inside a specific conda environment.
+
+    Example:
+      ["STAR", "--version"]
+    becomes:
+      ["conda", "run", "-n", "assembly_annotation", "STAR", "--version"]
     """
-    if shutil.which(tool) is None:
-        sys.exit(f"ERROR: required tool not found in PATH: {tool}")
+    cmd = [str(x) for x in cmd]
+    return [str(conda_exe), "run", "-n", str(env_name), *cmd]
+
+
+def check_tool_in_env(tool, env_name, conda_exe):
+    """
+    Check whether an external command exists inside a conda environment.
+    """
+    cmd = make_env_cmd(["which", tool], env_name, conda_exe)
+
+    result = subprocess.run(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+    if result.returncode != 0:
+        sys.exit(
+            f"ERROR: required tool not found in conda env '{env_name}': {tool}\n"
+            f"Command tested: {' '.join(cmd)}\n"
+            f"stderr:\n{result.stderr}"
+        )
+
+    print(f"Found {tool} in {env_name}: {result.stdout.strip()}", flush=True)
 
 
 def run(cmd, log_file=None, stdout_file=None, stderr_file=None):
@@ -25,7 +53,7 @@ def run(cmd, log_file=None, stdout_file=None, stderr_file=None):
 
     cmd is a list, not one shell string.
     Example:
-      ["STAR", "--runThreadN", "128", "--genomeDir", "index"]
+      ["conda", "run", "-n", "assembly_annotation", "STAR", "--version"]
 
     This avoids shell quoting problems with long paths.
     """
@@ -203,7 +231,7 @@ def main():
 
     parser.add_argument(
         "--monoex",
-        default="0",
+        default="1",
         help="FEELnc --monoex value. Default 0 removes monoexonic candidates."
     )
 
@@ -219,16 +247,31 @@ def main():
         help="Rebuild STAR index even if it already exists."
     )
 
+    parser.add_argument(
+        "--mapping_env",
+        default="assembly_annotation",
+        help=(
+            "Conda environment for STAR, StringTie, and AGAT. "
+            "Default: assembly_annotation"
+        )
+    )
+
+    parser.add_argument(
+        "--feelnc_env",
+        default="feelnc",
+        help=(
+            "Conda environment for FEELnc, Rscript, and fasta_ushuffle. "
+            "Default: feelnc"
+        )
+    )
+
+    parser.add_argument(
+        "--conda_exe",
+        default=os.environ.get("CONDA_EXE", "conda"),
+        help="Path to conda executable. Default: $CONDA_EXE if set, otherwise conda."
+    )
+
     args = parser.parse_args()
-
-    check_tool("STAR")
-    check_tool("stringtie")
-    check_tool("FEELnc_filter.pl")
-    check_tool("FEELnc_codpot.pl")
-    check_tool("FEELnc_classifier.pl")
-
-    if args.make_gff3:
-        check_tool("agat_convert_sp_gxf2gxf.pl")
 
     genome = Path(args.genome).resolve()
     braker_gtf = Path(args.braker_gtf).resolve()
@@ -269,9 +312,25 @@ def main():
 
     command_log = log_dir / "commands.log"
 
+    print(f"Main FEELnc directory: {out_dir}", flush=True)
+    print(f"Mapping/tools env:      {args.mapping_env}", flush=True)
+    print(f"FEELnc env:             {args.feelnc_env}", flush=True)
+    print(f"Conda executable:       {args.conda_exe}", flush=True)
+
+    check_tool_in_env("STAR", args.mapping_env, args.conda_exe)
+    check_tool_in_env("stringtie", args.mapping_env, args.conda_exe)
+
+    if args.make_gff3:
+        check_tool_in_env("agat_convert_sp_gxf2gxf.pl", args.mapping_env, args.conda_exe)
+
+    check_tool_in_env("FEELnc_filter.pl", args.feelnc_env, args.conda_exe)
+    check_tool_in_env("FEELnc_codpot.pl", args.feelnc_env, args.conda_exe)
+    check_tool_in_env("FEELnc_classifier.pl", args.feelnc_env, args.conda_exe)
+    check_tool_in_env("fasta_ushuffle", args.feelnc_env, args.conda_exe)
+    check_tool_in_env("Rscript", args.feelnc_env, args.conda_exe)
+
     pc_gtf = input_dir / "braker_utr.gtf"
 
-    print(f"Main FEELnc directory: {out_dir}", flush=True)
     print(f"Preparing annotation GTF: {pc_gtf}", flush=True)
 
     copy_or_decompress(braker_gtf, pc_gtf)
@@ -282,15 +341,19 @@ def main():
         genome_saindex_nbases = compute_genomeSAindex_nbases(genome)
 
         run(
-            [
-                "STAR",
-                "--runMode", "genomeGenerate",
-                "--genomeFastaFiles", genome,
-                "--genomeSAindexNbases", genome_saindex_nbases,
-                "--runThreadN", args.threads,
-                "--genomeDir", star_index_dir,
-                "--sjdbGTFfile", pc_gtf,
-            ],
+            make_env_cmd(
+                [
+                    "STAR",
+                    "--runMode", "genomeGenerate",
+                    "--genomeFastaFiles", genome,
+                    "--genomeSAindexNbases", genome_saindex_nbases,
+                    "--runThreadN", args.threads,
+                    "--genomeDir", star_index_dir,
+                    "--sjdbGTFfile", pc_gtf,
+                ],
+                args.mapping_env,
+                args.conda_exe,
+            ),
             log_file=command_log,
             stderr_file=log_dir / "STAR_genomeGenerate.stderr",
         )
@@ -324,19 +387,23 @@ def main():
             read_files_command = ["--readFilesCommand", "zcat"]
 
         run(
-            [
-                "STAR",
-                "--runMode", "alignReads",
-                "--twopassMode", "Basic",
-                "--genomeDir", star_index_dir,
-                "--runThreadN", args.threads,
-                *read_files_command,
-                "--readFilesIn", read1, read2,
-                "--outSAMstrandField", "intronMotif",
-                "--outFileNamePrefix", out_prefix,
-                "--outSAMtype", "BAM", "SortedByCoordinate",
-                "--outBAMcompression", "10",
-            ],
+            make_env_cmd(
+                [
+                    "STAR",
+                    "--runMode", "alignReads",
+                    "--twopassMode", "Basic",
+                    "--genomeDir", star_index_dir,
+                    "--runThreadN", args.threads,
+                    *read_files_command,
+                    "--readFilesIn", read1, read2,
+                    "--outSAMstrandField", "intronMotif",
+                    "--outFileNamePrefix", out_prefix,
+                    "--outSAMtype", "BAM", "SortedByCoordinate",
+                    "--outBAMcompression", "10",
+                ],
+                args.mapping_env,
+                args.conda_exe,
+            ),
             log_file=command_log,
             stderr_file=log_dir / f"STAR_{sample}.stderr",
         )
@@ -360,13 +427,17 @@ def main():
             sample_gtf = stringtie_dir / f"{sample}.gtf"
 
             run(
-                [
-                    "stringtie",
-                    bam,
-                    "-p", args.threads,
-                    "-G", pc_gtf,
-                    "-o", sample_gtf,
-                ],
+                make_env_cmd(
+                    [
+                        "stringtie",
+                        bam,
+                        "-p", args.threads,
+                        "-G", pc_gtf,
+                        "-o", sample_gtf,
+                    ],
+                    args.mapping_env,
+                    args.conda_exe,
+                ),
                 log_file=command_log,
                 stderr_file=log_dir / f"stringtie_{sample}.stderr",
             )
@@ -376,14 +447,18 @@ def main():
     merged_gtf = stringtie_dir / "stringtie_merged.gtf"
 
     run(
-        [
-            "stringtie",
-            "--merge",
-            "-p", args.threads,
-            "-G", pc_gtf,
-            "-o", merged_gtf,
-            stringtie_gtf_list,
-        ],
+        make_env_cmd(
+            [
+                "stringtie",
+                "--merge",
+                "-p", args.threads,
+                "-G", pc_gtf,
+                "-o", merged_gtf,
+                stringtie_gtf_list,
+            ],
+            args.mapping_env,
+            args.conda_exe,
+        ),
         log_file=command_log,
         stderr_file=log_dir / "stringtie_merge.stderr",
     )
@@ -391,28 +466,36 @@ def main():
     candidate_gtf = feelnc_dir / "candidate_lncRNA.gtf"
 
     run(
-        [
-            "FEELnc_filter.pl",
-            "-i", merged_gtf,
-            "-a", pc_gtf,
-            f"--monoex={args.monoex}",
-            "-p", args.threads,
-        ],
+        make_env_cmd(
+            [
+                "FEELnc_filter.pl",
+                "-i", merged_gtf,
+                "-a", pc_gtf,
+                f"--monoex={args.monoex}",
+                "-p", args.threads,
+            ],
+            args.feelnc_env,
+            args.conda_exe,
+        ),
         log_file=command_log,
         stdout_file=candidate_gtf,
         stderr_file=log_dir / "FEELnc_filter.stderr",
     )
 
     run(
-        [
-            "FEELnc_codpot.pl",
-            "-i", candidate_gtf,
-            "-a", pc_gtf,
-            "-g", genome,
-            "--mode=shuffle",
-            "--outdir", codpot_dir,
-            "-o", args.prefix,
-        ],
+        make_env_cmd(
+            [
+                "FEELnc_codpot.pl",
+                "-i", candidate_gtf,
+                "-a", pc_gtf,
+                "-g", genome,
+                "--mode=shuffle",
+                "--outdir", codpot_dir,
+                "-o", args.prefix,
+            ],
+            args.feelnc_env,
+            args.conda_exe,
+        ),
         log_file=command_log,
         stdout_file=log_dir / "FEELnc_codpot.stdout",
         stderr_file=log_dir / "FEELnc_codpot.stderr",
@@ -427,11 +510,15 @@ def main():
     classes_txt = feelnc_dir / f"{args.prefix}_classes.txt"
 
     run(
-        [
-            "FEELnc_classifier.pl",
-            "-i", lnc_gtf,
-            "-a", pc_gtf,
-        ],
+        make_env_cmd(
+            [
+                "FEELnc_classifier.pl",
+                "-i", lnc_gtf,
+                "-a", pc_gtf,
+            ],
+            args.feelnc_env,
+            args.conda_exe,
+        ),
         log_file=command_log,
         stdout_file=classes_txt,
         stderr_file=log_dir / "FEELnc_classifier.stderr",
@@ -441,19 +528,37 @@ def main():
 
     if args.make_gff3:
         run(
-            [
-                "agat_convert_sp_gxf2gxf.pl",
-                "-g", lnc_gtf,
-                "-o", lnc_gff3,
-            ],
+            make_env_cmd(
+                [
+                    "agat_convert_sp_gxf2gxf.pl",
+                    "-g", lnc_gtf,
+                    "-o", lnc_gff3,
+                ],
+                args.mapping_env,
+                args.conda_exe,
+            ),
             log_file=command_log,
             stdout_file=log_dir / "agat_lncRNA.stdout",
             stderr_file=log_dir / "agat_lncRNA.stderr",
         )
 
+    cwd = Path.cwd()
+    for log_name in [
+        "stringtie_merged.feelncfilter.log",
+        f"{args.prefix}.lncRNA.agat.log",
+        f"{args.prefix}.lncRNA.feelncclassifier.log",
+    ]:
+        log_path = cwd / log_name
+        if log_path.exists():
+            dest = log_dir / log_name
+            print(f"Moving log file: {log_path} -> {dest}", flush=True)
+            shutil.move(str(log_path), dest)
+
     print("\nDONE", flush=True)
 
     print(f"Main FEELnc directory:   {out_dir}", flush=True)
+    print(f"Mapping/tools env:       {args.mapping_env}", flush=True)
+    print(f"FEELnc env:              {args.feelnc_env}", flush=True)
     print(f"STAR index:              {star_index_dir}", flush=True)
     print(f"STAR BAM directory:      {star_bam_dir}", flush=True)
     print(f"BAM list:                {bam_list}", flush=True)

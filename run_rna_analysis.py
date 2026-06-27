@@ -12,7 +12,7 @@ Outputs (you may request any combination):
   --merge-expression   merge and process per-mode tables into a single expression table (FPKM/TPM/counts)
 Each output mode writes into its own directory under --out-dir; per-sample count matrices are placed at --out-dir.
 """
-import argparse, subprocess, glob, os, sys, math, re
+import argparse, subprocess, glob, os, sys, math, re, resource
 
 # ---------- helpers ----------
 
@@ -58,19 +58,41 @@ def main():
     ap.add_argument('--transcript-counts', action='store_true')
     ap.add_argument('--gene-counts',       action='store_true')
     ap.add_argument('--merge-expression',  action='store_true')
+
+    # Minimal additions for Iso-Seq counting
+    ap.add_argument('--mode', choices=['short-read-RNA', 'isoseq'], required=True,
+                    help='Sequencing mode: short-read-RNA (STAR + samtools -f 2) or isoseq (minimap2 + StringTie -L, no -f 2 filter)')
+
+    ap.add_argument('--lowthroughput', action='store_true',
+                    help='Relax StringTie expression thresholds for low-depth samples: -f 0.01 -c 1. Does not change mode-specific options such as -L or -g.')
+
+    ap.add_argument('--prepde-read-len', type=int, default=None,
+                    help='Optional average read length passed to prepDE.py -l. Leave unset to use prepDE default.')
+    ap.add_argument('--sample-names', nargs='+', default=None,
+                    help='Only process files whose derived sample name is in this list. '
+                         'Default: all files found in --reads-dir.')
+
     args = ap.parse_args()
+
+    # STAR BAM sort creates (threads × outBAMsortingBinsN) temp files simultaneously.
+    # With 128 threads the default 50 bins = 6400 files, exceeding the typical 1024 fd limit.
+    try:
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        target = 65536
+        resource.setrlimit(resource.RLIMIT_NOFILE, (min(target, hard), hard))
+    except Exception as exc:
+        print(f"Warning: could not raise open-file limit: {exc}", flush=True)
 
     print('Command invoked:', ' '.join(sys.argv), flush=True)
 
     if args.annotation.lower().endswith(('.gff', '.gff3')):
-        sys.exit('Error: GFF input is not suggested to run STAR; please provide a GTF (*.gtf) file.')
+        sys.exit('Error: GFF input is not suggested to run STAR/StringTie counting here; please provide a GTF (*.gtf) file.')
 
     if not args.map_only and not any([args.transcript_fpkm, args.gene_fpkm,
                                       args.gene_tpm, args.transcript_counts,
                                       args.gene_counts]):
         sys.exit('Error: select at least one output mode or use --map-only')
 
-    star_index    = os.path.join(args.out_dir, 'STAR_index')
     align_dir     = os.path.join(args.out_dir, 'alignments'); os.makedirs(align_dir, exist_ok=True)
     stringtie_dir = os.path.join(args.out_dir, 'stringtie'); os.makedirs(stringtie_dir, exist_ok=True)
 
@@ -82,87 +104,162 @@ def main():
     if args.gene_counts:       mode_dirs['gene_counts']       = os.path.join(args.out_dir, 'gene_counts')
     for d in mode_dirs.values(): os.makedirs(d, exist_ok=True)
 
-    for tool in [['STAR','--version'], ['stringtie','--version'], ['samtools','--version'], ['sort','--version']]:
+    tools = [['stringtie','--version'], ['samtools','--version'], ['sort','--version']]
+    if args.mode == 'isoseq':
+        tools.append(['minimap2','--version'])
+    else:
+        tools.append(['STAR','--version'])
+
+    for tool in tools:
         run_version(tool)
     print(flush=True)
 
-    idx_file = os.path.join(star_index, 'SAindex')
-    if not os.path.exists(idx_file):
-        cmd = [
-            'STAR','--runMode','genomeGenerate',
-            '--genomeFastaFiles', args.genome_fasta,
-            '--genomeSAindexNbases', str(compute_genomeSAindex_nbases(args.genome_fasta)),
-            '--runThreadN', str(args.threads),
-            '--genomeDir', star_index,
-            '--sjdbGTFfile', args.annotation
-        ]
-        print('Building STAR index with command:', ' '.join(cmd), flush=True)
-        os.makedirs(star_index, exist_ok=True)
-        run(cmd)
-    else:
-        print("STAR index exists, skipping build", flush=True)
+    if args.mode != 'isoseq':
+        star_index = os.path.join(args.out_dir, 'STAR_index')
+        idx_file   = os.path.join(star_index, 'SAindex')
+        if not os.path.exists(idx_file):
+            cmd = [
+                'STAR','--runMode','genomeGenerate',
+                '--genomeFastaFiles', args.genome_fasta,
+                '--genomeSAindexNbases', str(compute_genomeSAindex_nbases(args.genome_fasta)),
+                '--runThreadN', str(args.threads),
+                '--genomeDir', star_index,
+                '--sjdbGTFfile', args.annotation
+            ]
+            print('Building STAR index with command:', ' '.join(cmd), flush=True)
+            os.makedirs(star_index, exist_ok=True)
+            run(cmd)
+        else:
+            print("STAR index exists, skipping build", flush=True)
 
-    # process each sample (support both .fastq* and .fq* extensions)
-    fastq1 = glob.glob(os.path.join(args.reads_dir, '*1.cleaned.fastq*'))
-    fq1    = glob.glob(os.path.join(args.reads_dir, '*1.cleaned.fq*'))
-    r1_files = sorted(set(fastq1 + fq1))
+    # process each sample
+    if args.mode == 'isoseq':
+        patterns = [
+            '*.fastq', '*.fastq.gz',
+            '*.fq', '*.fq.gz',
+            '*.fasta', '*.fasta.gz',
+            '*.fa', '*.fa.gz'
+        ]
+        r1_files = []
+        for pat in patterns:
+            r1_files.extend(glob.glob(os.path.join(args.reads_dir, pat)))
+        r1_files = sorted(set(r1_files))
+    else:
+        # short-read mode: support both .fastq* and .fq* extensions
+        fastq1 = glob.glob(os.path.join(args.reads_dir, '*1.cleaned.fastq*'))
+        fq1    = glob.glob(os.path.join(args.reads_dir, '*1.cleaned.fq*'))
+        r1_files = sorted(set(fastq1 + fq1))
+
     samples = []
+    sample_filter = set(args.sample_names) if args.sample_names else None
+
     for r1 in r1_files:
         base = os.path.basename(r1)
-        m = re.match(r'^(?P<sample>.+?)(?P<mate>_R1|_1)\.cleaned\.(?P<ext>f(?:ast)?q(?:\.gz)?)$', base)
-        if not m:
-            print(f"Skipping unrecognized FASTQ name: {base}", flush=True)
+
+        if args.mode == 'isoseq':
+            sample = re.sub(r'(\.polished)?(\.hq)?\.(fastq|fq|fasta|fa)(\.gz)?$', '', base)
+            sample = sample.replace('-', '_')
+            r2 = None
+            paired = False
+        else:
+            m = re.match(r'^(?P<sample>.+?)(?P<mate>_R1|_1)\.cleaned\.(?P<ext>f(?:ast)?q(?:\.gz)?)$', base)
+            if not m:
+                print(f"Skipping unrecognized FASTQ name: {base}", flush=True)
+                continue
+            sample = m.group('sample').replace('-', '_')  # avoid prepDE mis-parsing -G in sample IDs
+            r2 = os.path.join(args.reads_dir, f"{m.group('sample')}{m.group('mate').replace('1','2')}.cleaned.{m.group('ext')}")
+            paired = os.path.exists(r2)
+            if not paired:
+                print(f"Single-end sample for {sample}, no R2 found: {r2}", flush=True)
+
+        if sample_filter and sample not in sample_filter:
+            print(f"Skipping {sample}: not in --sample-names list", flush=True)
             continue
-        sample = m.group('sample').replace('-', '_')  # avoid prepDE mis-parsing -G in sample IDs
-        r2 = os.path.join(args.reads_dir, f"{m.group('sample')}{m.group('mate').replace('1','2')}.cleaned.{m.group('ext')}")
-        paired = os.path.exists(r2)
-        if not paired:
-            print(f"Single-end sample for {sample}, no R2 found: {r2}", flush=True)
+
         samples.append(sample)
 
         # Use an underscore suffix to avoid STAR's ._STARpass1 naming that confuses MultiQC.
         pref = os.path.join(align_dir, sample + '_')
-        bam  = pref + 'Aligned.sortedByCoord.out.bam'
-        if not os.path.exists(bam):
-            cmd = [
-                'STAR','--runMode','alignReads','--twopassMode','Basic',
-                '--runThreadN', str(args.threads),
-                '--genomeDir', star_index,
-                '--outSAMtype','BAM','SortedByCoordinate',
-                '--quantMode','TranscriptomeSAM','GeneCounts',
-                '--outFileNamePrefix', pref,
-                '--outSAMstrandField','intronMotif'
-            ]
-            if paired:
-                cmd += ['--readFilesIn', r1, r2]
+
+        if args.mode == 'isoseq':
+            bam = pref + 'minimap2.sorted.bam'
+
+            if not os.path.exists(bam):
+                mm2_cmd = (
+                    f"minimap2 -ax splice:hq -uf -t {args.threads} "
+                    f"{args.genome_fasta} {r1} | "
+                    f"samtools sort -@ {args.threads} -l 9 -o {bam} -"
+                )
+                print(f"Running minimap2 Iso-Seq alignment for {sample} with command:", mm2_cmd, flush=True)
+                run(mm2_cmd, use_shell=True)
+                run(['samtools', 'index', '-@', str(args.threads), bam])
             else:
-                cmd += ['--readFilesIn', r1]
+                print(f"Skipping minimap2 for {sample}, BAM exists", flush=True)
 
-            if r1.endswith('.gz'):
-                cmd += ['--readFilesCommand','zcat']
-            print(f"Running STAR alignment for {sample} with command:", ' '.join(cmd), flush=True)
-            run(cmd)
+            # Important: do not use samtools -f 2 for Iso-Seq / long-read data
+            bam_flag2 = bam
+
         else:
-            print(f"Skipping STAR for {sample}, BAM exists", flush=True)
+            bam  = pref + 'Aligned.sortedByCoord.out.bam'
 
-        bam_flag2 = pref + 'flag2.bam'
-        samtools_cmd = ['samtools','view','-b','-f','2','-@', str(args.threads), bam, '-o', bam_flag2]
-        print('Filtering BAM with command:', ' '.join(samtools_cmd), flush=True)
-        run(samtools_cmd)
-        
+            if not os.path.exists(bam):
+                cmd = [
+                    'STAR','--runMode','alignReads','--twopassMode','Basic',
+                    '--runThreadN', str(args.threads),
+                    '--genomeDir', star_index,
+                    '--outBAMcompression', '9',
+                    '--outSAMtype','BAM','SortedByCoordinate',
+                    '--quantMode','TranscriptomeSAM','GeneCounts',
+                    '--outFileNamePrefix', pref,
+                    '--outSAMstrandField','intronMotif'
+                ]
+                if paired:
+                    cmd += ['--readFilesIn', r1, r2]
+                else:
+                    cmd += ['--readFilesIn', r1]
+
+                if r1.endswith('.gz'):
+                    cmd += ['--readFilesCommand','zcat']
+                print(f"Running STAR alignment for {sample} with command:", ' '.join(cmd), flush=True)
+                run(cmd)
+            else:
+                print(f"Skipping STAR for {sample}, BAM exists", flush=True)
+
+            bam_flag2 = pref + 'flag2.bam'
+            samtools_cmd = ['samtools','view','-O', 'BAM,level=9','-f','2','-@', str(args.threads), bam, '-o', bam_flag2]
+            print('Filtering BAM with command:', ' '.join(samtools_cmd), flush=True)
+            run(samtools_cmd)
+
         if args.map_only:
             continue
 
         # run StringTie
         raw_dir = os.path.join(stringtie_dir, sample); os.makedirs(raw_dir, exist_ok=True)
-        cmd = [
-            'stringtie', bam_flag2, '-G', args.annotation,
+
+        cmd = ['stringtie', bam_flag2]
+
+
+        if args.mode == 'isoseq':
+            cmd += ['-L']
+        else:
+            cmd += ['-g', '50']
+
+        if args.lowthroughput:
+            cmd += ['-f', '0.01', '-c', '1']
+        else:
+            cmd += ['-f', '0.15', '-c', '2']
+        
+
+        cmd += [
+            '-G', args.annotation,
             '-o', os.path.join(raw_dir,'stringtie.gtf'),
             '-p', str(args.threads), '-e', '-l', sample,
-            '-b', raw_dir, '-f','0.15','-m','200','-a','10',
-            '-j','1','-c','2','-g','50','-M','0.95',
+            '-b', raw_dir, '-m','200','-a','10',
+            '-j','1','-M','0.95',
             '-A', os.path.join(raw_dir,'abundance.tab')
         ]
+
+
         run(cmd)
 
         if args.transcript_fpkm:
@@ -186,19 +283,28 @@ def main():
                 gtf_file = os.path.abspath(os.path.join(stringtie_dir, sample, 'stringtie.gtf'))
                 fh.write(f"{sample}\t{gtf_file}\n")
                 print('Mapping entry:', sample, '->', gtf_file, flush=True)
+
         script_dir = os.path.dirname(os.path.abspath(__file__))
         prepde_script = os.path.join(script_dir, 'prepDE.py')
+
         prepde_cmd = ['python3', '-W', 'ignore::SyntaxWarning', prepde_script, '-i', mapping_file]
+
+        if args.prepde_read_len is not None:
+            prepde_cmd += ['-l', str(args.prepde_read_len)]
+
         if args.gene_counts:
             gene_matrix = os.path.join(mode_dirs['gene_counts'], 'gene_count_matrix.csv')
             prepde_cmd += ['-g', gene_matrix]
         if args.transcript_counts:
             trans_matrix = os.path.join(mode_dirs['transcript_counts'], 'transcript_count_matrix.csv')
             prepde_cmd += ['-t', trans_matrix]
+
         print('Running prepDE command:', ' '.join(prepde_cmd), flush=True)
+
         try:
             run(prepde_cmd)
             print("Successfully generated count matrices", flush=True)
+
             # create sorted copies
             if args.gene_counts:
                 sorted_gene_counts = os.path.join(mode_dirs['gene_counts'], 'gene_count_matrix.sorted.csv')
@@ -206,6 +312,7 @@ def main():
             if args.transcript_counts:
                 sorted_trans_counts = os.path.join(mode_dirs['transcript_counts'], 'transcript_count_matrix.sorted.csv')
                 run(f"head -n1 {trans_matrix} > {sorted_trans_counts}; tail -n+2 {trans_matrix} | sort -t, -k1,1 >> {sorted_trans_counts}", use_shell=True)
+
         except subprocess.CalledProcessError as e:
             sys.exit(e.returncode)
 
@@ -239,6 +346,7 @@ def main():
                 fh.write('ID\t' + '\t'.join([s+suffix for s in samples]) + '\n')
                 for id_ in sorted(ids):
                     fh.write(id_ + '\t' + '\t'.join(expr[id_].get(s+suffix, '.') for s in samples) + '\n')
+
         # gene FPKM
         if args.gene_fpkm:
             suffix = '.g.fpkm'
@@ -267,6 +375,7 @@ def main():
                 fh.write('ID\t' + '\t'.join([s+suffix for s in samples]) + '\n')
                 for id_ in sorted(ids):
                     fh.write(id_ + '\t' + '\t'.join(expr[id_].get(s+suffix, '.') for s in samples) + '\n')
+
         # gene TPM
         if args.gene_tpm:
             suffix = '.g.tpm'
@@ -294,7 +403,8 @@ def main():
             with open(out, 'w') as fh:
                 fh.write('ID\t' + '\t'.join([s+suffix for s in samples]) + '\n')
                 for id_ in sorted(ids):
-                    fh.write(id_ + '\t' + '\t'.join(expr[id_].get(s+suffix, '.') for s in samples) + '\n')  # ensure sort by first column
+                    fh.write(id_ + '\t' + '\t'.join(expr[id_].get(s+suffix, '.') for s in samples) + '\n')
+
         # gene counts
         if args.gene_counts and 'sorted_gene_counts' in locals():
             gene_cols, gene_data = [], {}
@@ -313,6 +423,7 @@ def main():
                 fh.write('ID\t' + '\t'.join(gene_cols) + '\n')
                 for id_ in sorted(gene_data):
                     fh.write(id_ + '\t' + '\t'.join(gene_data[id_].get(c) or '.' for c in gene_cols) + '\n')
+
         # transcript counts
         if args.transcript_counts and 'sorted_trans_counts' in locals():
             t_cols, t_data = [], {}

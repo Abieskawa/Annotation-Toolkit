@@ -691,6 +691,31 @@ def fix_gb_origin_lines(lines, args):
             output.append('\t'.join([seq, source, 'exon', grec['start'], grec['end'], '.', grec['strand'], '.', reconst_attrs({'ID': f"{tid}.exon{ex_count}", 'Parent': tid})]))
     return output
     
+def fix_lncrna(lines, args):
+    src = getattr(args, 'lncrna_source', None)
+    out = []
+    for line in lines:
+        line = line.rstrip('\n')
+        if not line.strip() or line.startswith('#'):
+            out.append(line)
+            continue
+        parts = line.split('\t')
+        if len(parts) != 9:
+            out.append(line)
+            continue
+        feat_l = parts[2].lower()
+        if src:
+            parts[1] = src
+        if feat_l == 'gene':
+            attrs = parse_attrs(parts[8])
+            if 'gene_biotype' not in attrs:
+                attrs['gene_biotype'] = 'lncRNA'
+            parts[8] = reconst_attrs(attrs)
+        elif feat_l == 'rna':
+            parts[2] = 'lnc_RNA'
+        out.append('\t'.join(parts))
+    return out
+
 def fix_gff_lines_main(lines, csv_fp, in_fmt, args):
     if in_fmt == "mitos":
         return fix_mitos_lines(lines, args)
@@ -698,8 +723,10 @@ def fix_gff_lines_main(lines, csv_fp, in_fmt, args):
         return fix_braker3(lines, args), []
     elif in_fmt in ("infernal", "trnascan-se"):
         return fix_gff_lines(lines, csv_fp, in_fmt, args), []
-    elif in_fmt == ("gb"):
+    elif in_fmt == "gb":
         return fix_gb_origin_lines(lines, args), []
+    elif in_fmt == "lncrna":
+        return fix_lncrna(lines, args), []
     else:
         return lines, []
 
@@ -801,7 +828,7 @@ def process_file(fmt, fname, args):
         conv_count = len(converted)
         lines = converted
         dropped = drops2
-    elif fmt_lower in ("braker3", "mitos", "trnascan-se", "gb"):
+    elif fmt_lower in ("braker3", "mitos", "trnascan-se", "gb", "lncrna"):
         lines = orig_lines[:]
     fixed, local_dropped = fix_gff_lines_main(lines, args.csv, fmt_lower, args)
     dropped.extend(local_dropped)
@@ -936,7 +963,7 @@ def main():
         description="GFF combine & fix tool. Processes all input files, writes intermediate _fix.gff files, then merges them into merged_fix.gff."
     )
     parser.add_argument("-I", nargs=2, metavar=("FORMAT","FILE"), action="append", required=True,
-                        help="(FORMAT in {infernal, trnascan-se, braker3, mitos, gb})")
+                        help="(FORMAT in {infernal, trnascan-se, braker3, mitos, gb, lncrna})")
     parser.add_argument("--csv", type=str, default="Rfam_15_0.csv",
                         help="CSV for lookup (default=Rfam_15_0.csv).")
     parser.add_argument("--outdir", type=str, required=True,
@@ -959,6 +986,8 @@ def main():
                     help="Specify source field for GB input. If provided, this value is used in the second column; otherwise, default is '.'.")
     parser.add_argument("--gbf", type=str, default=None,
                     help="Path to GenBank file (.gb/.gbf) to extract strand information. Required when using '-I gb'.")
+    parser.add_argument("--lncrna-source", type=str, default=None,
+                    help="Override source (column 2) for lncRNA GFF3 entries. E.g. 'FEELnc' or 'Gnomon'.")
     
     args = parser.parse_args()
 
