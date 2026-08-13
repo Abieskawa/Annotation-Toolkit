@@ -2,6 +2,7 @@
 import os
 import re
 import sys
+import math
 import subprocess
 import argparse
 import statistics
@@ -347,28 +348,79 @@ def ensure_unique_entries(df, entry_type):
     return df, warning_msg
 
 # -----------------------------------------------------------------------
+# Helper: automatically choose a readable histogram bin width
+# -----------------------------------------------------------------------
+def _nice_round(x):
+    """Round x up to a 'nice' number (1, 2, or 5 times a power of 10) so bin
+    widths read like 500/1000/2500 rather than arbitrary values like 743."""
+    if x <= 0:
+        return 1
+    exponent = math.floor(math.log10(x))
+    fraction = x / (10 ** exponent)
+    if fraction <= 1:
+        nice_fraction = 1
+    elif fraction <= 2:
+        nice_fraction = 2
+    elif fraction <= 5:
+        nice_fraction = 5
+    else:
+        nice_fraction = 10
+    return int(nice_fraction * (10 ** exponent))
+
+MAX_READABLE_BINS = 60
+
+def auto_bin_size(lengths, target_bins=30, max_bins=MAX_READABLE_BINS):
+    """
+    Pick a bin width automatically via the Freedman-Diaconis rule
+    (width = 2*IQR / n^(1/3)), rounded to a 'nice' number, then widened if
+    needed so a long right tail (common for gene lengths) doesn't still blow
+    the bin count past `max_bins`. Capped at MAX_READABLE_BINS by default so
+    auto mode never trips plot_bar's own too-many-bins warning.
+    """
+    n = len(lengths)
+    if n < 2:
+        return 1
+    sorted_lengths = sorted(lengths)
+    q1, _, q3 = statistics.quantiles(sorted_lengths, n=4)
+    iqr = q3 - q1
+    if iqr <= 0:
+        # Bulk of the data is identical/near-identical; size off the full range instead.
+        data_range = sorted_lengths[-1] - sorted_lengths[0]
+        return _nice_round(max(data_range / target_bins, 1))
+
+    bin_size = _nice_round(2 * iqr / (n ** (1 / 3)))
+    max_len = sorted_lengths[-1]
+    while bin_size > 0 and max_len / bin_size > max_bins:
+        bin_size = _nice_round(bin_size * 1.5)
+    return bin_size
+
+# -----------------------------------------------------------------------
 # Helper: Custom binning with non-overlapping ranges and custom labels
 # -----------------------------------------------------------------------
-def custom_binning(lengths, bin_size, thresh):
+def custom_binning(lengths, bin_size):
     """
     Bins the data with the following logic:
       - First bin: values < bin_size; label: "<{bin_size}"
-      - Subsequent bins: each covers values from (previous bin's maximum + 1) to the current boundary.
-      - An extra bin: values > thresh; label: ">{thresh}"
+      - Every subsequent bin covers the next bin_size-wide range, continuing up
+        to the maximum value actually present in `lengths` (no catch-all bin).
     Returns three lists: centers (for bar placement), counts, and labels.
     """
     counts = []
     labels = []
     centers = []
+    if not lengths:
+        return centers, counts, labels
+
     first_count = sum(1 for x in lengths if x < bin_size)
     counts.append(first_count)
     labels.append(f"<{bin_size}")
     first_center = (0 + (bin_size - 1)) / 2
     centers.append(first_center)
-    
+
+    max_len = max(lengths)
     lower = bin_size + 1
     upper = bin_size * 2
-    while upper <= thresh:
+    while lower <= max_len:
         cnt = sum(1 for x in lengths if lower <= x <= upper)
         counts.append(cnt)
         labels.append(f"{lower}-{upper}")
@@ -376,19 +428,23 @@ def custom_binning(lengths, bin_size, thresh):
         centers.append(center)
         lower = upper + 1
         upper += bin_size
-        
-    extra_count = sum(1 for x in lengths if x > thresh)
-    counts.append(extra_count)
-    labels.append(f">{thresh}")
-    center_extra = thresh + bin_size / 2
-    centers.append(center_extra)
-    
+
     return centers, counts, labels
+
+def find_bin_index(value, bin_size):
+    """
+    Return which custom_binning() bin a single value falls into (0-based index),
+    mirroring that function's boundary logic so a value maps to the same bin
+    its bar was drawn in. Computed directly (no catch-all bin to special-case).
+    """
+    if value < bin_size:
+        return 0
+    return 1 + int((value - bin_size - 1) // bin_size)
 
 # -----------------------------------------------------------------------
 # Utility: Plot a length histogram with custom bin labels
 # -----------------------------------------------------------------------
-def plot_bar(lengths, med, out_file, bin_size, thresh, xlabel):
+def plot_bar(lengths, med, out_file, bin_size, xlabel):
     """
     Plots a histogram of 'lengths' using custom binning and saves the plot.
     """
@@ -396,16 +452,29 @@ def plot_bar(lengths, med, out_file, bin_size, thresh, xlabel):
         print("No lengths to plot.")
         return
 
-    centers, counts, labels = custom_binning(lengths, bin_size, thresh)
+    centers, counts, labels = custom_binning(lengths, bin_size)
+    if len(centers) > MAX_READABLE_BINS:
+        print(f"[WARN] Gene-length histogram for '{xlabel}' has {len(centers)} bins "
+              f"(bin_size={bin_size}); consider a larger --hist-bin-size for a "
+              f"more readable plot.", file=sys.stderr)
+
     plt.figure(figsize=(8,6))
     bar_width = bin_size * 0.8
     plt.bar(centers, counts, width=bar_width, align='center', alpha=0.7, edgecolor='black')
-    plt.axvline(med, color='red', linestyle='dashed', linewidth=2, label=f"Median: {int(med)}")
+
+    # Draw the median line at the CENTER of whichever bin actually contains it,
+    # not at its raw numeric value: bars sit at synthetic bin-center coordinates
+    # (especially the first "<bin_size" bin), so plotting the true value directly
+    # could land the line off a bar's actual position. The label still shows the
+    # real value.
+    median_x = centers[find_bin_index(med, bin_size)]
+    plt.axvline(median_x, color='red', linestyle='dashed', linewidth=2, label=f"Median: {int(med)}")
+
     plt.xlabel(xlabel)
     plt.ylabel("Frequency")
     plt.title("Length Distribution")
     plt.legend()
-    plt.xticks(centers, labels)
+    plt.xticks(centers, labels, rotation=45, ha='right')
     plt.tight_layout()
     plt.savefig(out_file)
     plt.close()
@@ -439,6 +508,44 @@ def check_codon(mrna, grp, codon_type):
     if count > 1:
         return f"mRNA {mrna_id} has multiple {codon_type} codons ({count})."
     return ""
+
+# -----------------------------------------------------------------------
+# Helper: average/max gene length for one biotype within a gene DataFrame scope
+# -----------------------------------------------------------------------
+def biotype_length_stats(genes_df_scope, biotype):
+    """
+    Return (avg, max) gene length for one biotype within a gene DataFrame scope
+    (e.g. Non-Split, Split, or unscoped). Uses an existing 'gene_length' column
+    if present, otherwise computes it on the fly. Returns (0, 0) if no genes of
+    that biotype are present.
+    """
+    subset = genes_df_scope[genes_df_scope["gene_biotype"] == biotype]
+    if subset.empty:
+        return 0, 0
+    lengths = subset["gene_length"] if "gene_length" in subset.columns else (subset["end"] - subset["start"]).abs()
+    return lengths.mean(), lengths.max()
+
+# -----------------------------------------------------------------------
+# Helper: spliced transcript length (sum of exon lengths), distinct from gene
+# length (the gene feature's own genomic span, which includes introns).
+# -----------------------------------------------------------------------
+def transcript_spliced_lengths(exon_df, transcript_ids):
+    """
+    Return a list of spliced transcript lengths (sum of exon lengths per
+    transcript, excluding introns) for the given set of transcript IDs.
+    This is 'transcript length' in the mature-RNA sense -- not to be confused
+    with 'gene length', which comes from the gene feature's own start/end and
+    includes introns and, for multi-isoform genes, every isoform's envelope.
+    """
+    transcript_ids = set(transcript_ids)
+    if not transcript_ids or exon_df.empty:
+        return []
+    relevant_exons = exon_df[exon_df["Parent"].isin(transcript_ids)]
+    if relevant_exons.empty:
+        return []
+    exon_lengths = (relevant_exons["end"] - relevant_exons["start"]).abs() + 1
+    lengths_by_tx = exon_lengths.groupby(relevant_exons["Parent"]).sum()
+    return lengths_by_tx.tolist()
 
 # -----------------------------------------------------------------------
 # New Helper: Merge overlapping intervals
@@ -502,7 +609,33 @@ def calculate_genome_size(fasta_file, include_set=None):
     return total_size
 
 # -----------------------------------------------------------------------
-# Structural Annotation Mode 
+# Helper: transcript/exon/single-exon-gene stats for one gene set
+# -----------------------------------------------------------------------
+def compute_transcript_exon_stats(gene_ids, transcript_df, exon_df):
+    """
+    Given a set of gene IDs (e.g. all protein_coding genes, all lncRNA genes,
+    or every gene when gene_biotype isn't available), a transcript-type
+    DataFrame (mRNA rows, lnc_RNA rows, ...) with 'ID'/'Parent' columns, and
+    the full exon DataFrame, return (n_transcripts, n_exons, n_single_exon_genes)
+    scoped to that gene set.
+    """
+    gene_ids = set(gene_ids)
+    if not gene_ids or transcript_df.empty:
+        return 0, 0, 0
+    tx_subset = transcript_df[transcript_df['Parent'].isin(gene_ids)]
+    n_transcripts = tx_subset.shape[0]
+    if tx_subset.empty:
+        return n_transcripts, 0, 0
+    tx_exons = exon_df.merge(tx_subset[['ID']], left_on='Parent', right_on='ID', how='inner')
+    n_exons = tx_exons.shape[0]
+    tx_map = tx_subset[['ID', 'Parent']].rename(columns={'Parent': 'Gene_ID'})
+    exons_merged = tx_exons.merge(tx_map, left_on='Parent', right_on='ID', how='left', suffixes=('_exon', '_tx'))
+    exon_counts = exons_merged.groupby('Gene_ID').size()
+    n_single = sum(1 for gid in gene_ids if exon_counts.get(gid, 0) == 1)
+    return n_transcripts, n_exons, n_single
+
+# -----------------------------------------------------------------------
+# Structural Annotation Mode
 # -----------------------------------------------------------------------
 def run_structural(args):
     cols = ['seqid','source','type','start','end','score','strand','phase','attributes']
@@ -520,6 +653,8 @@ def run_structural(args):
     pseudos_df, pseudo_dup_msg = ensure_unique_entries(pseudos_df, "pseudogene")
     mRNA_df = df[df['type'] == 'mRNA'].copy()
     mRNA_df, mrna_dup_msg = ensure_unique_entries(mRNA_df, "mRNA")
+    lncrna_tx_df = df[df['type'] == 'lnc_RNA'].copy()
+    lncrna_tx_df, lncrna_dup_msg = ensure_unique_entries(lncrna_tx_df, "lnc_RNA")
     exon_df = df[df['type'] == "exon"].copy()
     exon_df, exon_dup_msg = ensure_unique_entries(exon_df, "exon")
     
@@ -564,32 +699,24 @@ def run_structural(args):
                 if err:
                     stop_errs.append(err)
 
-    if gene_biotype_available:
-        gene_info = genes_df[['ID', 'gene_biotype']].rename(columns={'ID': 'gene'})
-        mRNA_biotype = df[df['type'] == 'mRNA'].merge(gene_info, left_on='Parent', right_on='gene', how='left')
-        pc_mrnas = mRNA_biotype[mRNA_biotype['gene_biotype'] == 'protein_coding'].copy()
-        pc_exons = exon_df.merge(pc_mrnas[['ID']], left_on='Parent', right_on='ID', how='inner')
-        n_exon = pc_exons.shape[0]
-        pc_mrnas_map = pc_mrnas[['ID', 'Parent']].rename(columns={'Parent': 'Gene_ID'})
-        pc_exons_merged = pc_exons.merge(pc_mrnas_map, left_on='Parent', right_on='ID', how='left', suffixes=('_exon','_mRNA'))
-        pc_exon_counts = pc_exons_merged.groupby('Gene_ID').size()
-        single_exon_genes = 0
-        pc_genes = genes_df[genes_df["gene_biotype"] == "protein_coding"]
-        for gid in pc_genes['ID']:
-            if pc_exon_counts.get(gid, 0) == 1:
-                single_exon_genes += 1
-    else:
-        n_exon = exon_df.shape[0]
-        mRNA_gene_map = mRNA_df[['ID','Parent']].rename(columns={'Parent':'Gene_ID'})
-        exons_merged = exon_df.merge(mRNA_gene_map, left_on='Parent', right_on='ID', how='left', suffixes=('_exon','_mRNA'))
-        exon_counts = exons_merged.groupby('Gene_ID').size()
-        unique_genes = genes_df.copy()
-        single_exon_genes = 0
-        for gid in unique_genes['ID']:
-            if exon_counts.get(gid, 0) == 1:
-                single_exon_genes += 1
-
     n_mrna = mRNA_df.shape[0]
+
+    def _biotype_transcript_exon_stats(genes_scope, mrna_scope, lncrna_tx_scope, exon_scope):
+        """
+        Protein-coding and lncRNA transcript/exon/single-exon stats, all computed
+        from the SAME scoped dataframes (e.g. all Non-Split, or all Split) so every
+        number in a scope is mutually consistent -- never mixing a globally-scoped
+        count with a Non-Split-scoped one.
+        """
+        if gene_biotype_available:
+            pc_ids = genes_scope.loc[genes_scope["gene_biotype"] == "protein_coding", "ID"]
+            lnc_ids = genes_scope.loc[genes_scope["gene_biotype"] == "lncRNA", "ID"]
+        else:
+            pc_ids = genes_scope["ID"]
+            lnc_ids = genes_scope["ID"].iloc[0:0]  # empty, same dtype
+        _, n_exon_pc, single_exon_pc = compute_transcript_exon_stats(pc_ids, mrna_scope, exon_scope)
+        n_lnc_tx, n_lnc_exon, single_exon_lnc = compute_transcript_exon_stats(lnc_ids, lncrna_tx_scope, exon_scope)
+        return pc_ids, n_exon_pc, single_exon_pc, lnc_ids, n_lnc_tx, n_lnc_exon, single_exon_lnc
 
     # Compute gene lengths (avoid SettingWithCopyWarning).
     all_genes = genes_df.copy()
@@ -617,11 +744,11 @@ def run_structural(args):
         genes_df_included = genes_df[~genes_df["seqid"].isin(split_set)].copy()
         pseudos_df_included = pseudos_df[~pseudos_df["seqid"].isin(split_set)].copy()
         mRNA_df_included = mRNA_df[~mRNA_df["seqid"].isin(split_set)].copy()
+        lncrna_tx_df_included = lncrna_tx_df[~lncrna_tx_df["seqid"].isin(split_set)].copy()
         exon_df_included = exon_df[~exon_df["seqid"].isin(split_set)].copy()
         n_genes_included = genes_df_included.shape[0]
         n_pseudos_included = pseudos_df_included.shape[0]
         n_mrna_included = mRNA_df_included.shape[0]
-        n_exon_included = exon_df_included.shape[0]
         if not genes_df_included.empty:
             genes_df_included = genes_df_included.copy()
             genes_df_included.loc[:, "gene_length"] = (genes_df_included["end"] - genes_df_included["start"]).abs()
@@ -630,13 +757,22 @@ def run_structural(args):
         else:
             median_included = 0
 
-        # Calculate protein-coding average length for Non-Split scaffolds.
+        # Protein-coding/lncRNA transcript+exon+single-exon stats, scoped to Non-Split
+        # scaffolds only -- every number below is derived from the same Non-Split
+        # dataframes, so it can never disagree with the Non-Split gene-length stats.
+        (pc_gene_ids_included, n_exon_included, single_exon_genes_included,
+         lncrna_gene_ids_included, n_lncrna_transcripts_included, n_lncrna_exon_included,
+         single_exon_lncrna_genes_included) = _biotype_transcript_exon_stats(
+            genes_df_included, mRNA_df_included, lncrna_tx_df_included, exon_df_included)
+
+        # Calculate protein-coding average/max length for Non-Split scaffolds.
         if gene_biotype_available:
-            pc_included = genes_df_included[genes_df_included["gene_biotype"]=="protein_coding"]
-            if not pc_included.empty:
-                avg_length_pc_included = pc_included["gene_length"].mean()
-            else:
-                avg_length_pc_included = 0
+            avg_length_pc_included, max_length_pc_included = biotype_length_stats(genes_df_included, "protein_coding")
+
+        # mRNA (transcript) mean spliced length for Non-Split scaffolds -- distinct
+        # from gene length: sum of exon lengths per mRNA, not the gene's own span.
+        mrna_lengths_included = transcript_spliced_lengths(exon_df_included, mRNA_df_included["ID"])
+        avg_mrna_length_included = statistics.mean(mrna_lengths_included) if mrna_lengths_included else 0
 
         # (Pseudogene average length for Non-Split scaffolds)
         if not pseudos_df_included.empty:
@@ -647,11 +783,11 @@ def run_structural(args):
         genes_df_split = genes_df[genes_df["seqid"].isin(split_set)].copy()
         pseudos_df_split = pseudos_df[pseudos_df["seqid"].isin(split_set)].copy()
         mRNA_df_split = mRNA_df[mRNA_df["seqid"].isin(split_set)].copy()
+        lncrna_tx_df_split = lncrna_tx_df[lncrna_tx_df["seqid"].isin(split_set)].copy()
         exon_df_split = exon_df[exon_df["seqid"].isin(split_set)].copy()
         n_genes_split = genes_df_split.shape[0]
         n_pseudos_split = pseudos_df_split.shape[0]
         n_mrna_split = mRNA_df_split.shape[0]
-        n_exon_split = exon_df_split.shape[0]
         if not genes_df_split.empty:
             genes_df_split = genes_df_split.copy()
             genes_df_split.loc[:, "gene_length"] = (genes_df_split["end"] - genes_df_split["start"]).abs()
@@ -660,13 +796,19 @@ def run_structural(args):
         else:
             median_split = 0
 
-        # Calculate protein-coding average length for Split scaffolds.
+        # Same scoped stats as above, but for the Split scaffolds.
+        (pc_gene_ids_split, n_exon_split, single_exon_genes_split,
+         lncrna_gene_ids_split, n_lncrna_transcripts_split, n_lncrna_exon_split,
+         single_exon_lncrna_genes_split) = _biotype_transcript_exon_stats(
+            genes_df_split, mRNA_df_split, lncrna_tx_df_split, exon_df_split)
+
+        # Calculate protein-coding average/max length for Split scaffolds.
         if gene_biotype_available:
-            pc_split = genes_df_split[genes_df_split["gene_biotype"]=="protein_coding"]
-            if not pc_split.empty:
-                avg_length_pc_split = pc_split["gene_length"].mean()
-            else:
-                avg_length_pc_split = 0
+            avg_length_pc_split, max_length_pc_split = biotype_length_stats(genes_df_split, "protein_coding")
+
+        # mRNA (transcript) mean spliced length for Split scaffolds.
+        mrna_lengths_split = transcript_spliced_lengths(exon_df_split, mRNA_df_split["ID"])
+        avg_mrna_length_split = statistics.mean(mrna_lengths_split) if mrna_lengths_split else 0
         # (Pseudogene average length for Split scaffolds.)
         if not pseudos_df_split.empty:
             avg_length_pseudogene_split = pseudos_df_split["end"].sub(pseudos_df_split["start"]).abs().mean()
@@ -676,17 +818,21 @@ def run_structural(args):
         n_genes_included = n_genes
         n_pseudos_included = n_pseudos
         n_mrna_included = n_mrna
-        n_exon_included = n_exon
         median_included = median_len
         genome_size_included = full_genome_size
         genes_df_included = genes_df.copy()
+
+        (pc_gene_ids_included, n_exon_included, single_exon_genes_included,
+         lncrna_gene_ids_included, n_lncrna_transcripts_included, n_lncrna_exon_included,
+         single_exon_lncrna_genes_included) = _biotype_transcript_exon_stats(
+            genes_df, mRNA_df, lncrna_tx_df, exon_df)
+
         if gene_biotype_available:
-            pc_included = genes_df.copy()  # all genes_df
-            pc_included = pc_included[pc_included["gene_biotype"]=="protein_coding"]
-            if not pc_included.empty:
-                avg_length_pc_included = pc_included["end"].sub(pc_included["start"]).abs().mean()
-            else:
-                avg_length_pc_included = 0
+            avg_length_pc_included, max_length_pc_included = biotype_length_stats(genes_df, "protein_coding")
+
+        # mRNA (transcript) mean spliced length (no --split_scaffolds given, unscoped).
+        mrna_lengths_included = transcript_spliced_lengths(exon_df, mRNA_df["ID"])
+        avg_mrna_length_included = statistics.mean(mrna_lengths_included) if mrna_lengths_included else 0
         if not pseudos_df.empty:
             avg_length_pseudogene_included = pseudos_df["end"].sub(pseudos_df["start"]).abs().mean()
         else:
@@ -713,34 +859,20 @@ def run_structural(args):
             f.write(">> SUMMARY (Non-Split scaffolds):\n")
             f.write(f"Genes (unique): {n_genes_included}\n")
             f.write(f"Pseudogenes (unique): {n_pseudos_included}\n")
-            f.write(f"Single-exon genes (Protein-coding): {single_exon_genes}\n")
-            f.write(f"mRNAs (unique): {n_mrna_included}\n")
-            f.write(f"Exons (unique, Protein-coding if only available): {n_exon_included}\n")
             f.write(f"Median gene length (all genes): {median_included}\n")
             f.write(f"Genome size (Non-Split): {genome_size_included}\n")
-            if gene_biotype_available:
-                f.write(f"Protein-coding genes average length: {avg_length_pc_included:.4f} bp\n")
             f.write("\n====\n\n")
             f.write(">> SUMMARY (Split scaffolds):\n")
             f.write(f"Genes (unique): {n_genes_split}\n")
             f.write(f"Pseudogenes (unique): {n_pseudos_split}\n")
-            f.write(f"mRNAs (unique): {n_mrna_split}\n")
-            f.write(f"Exons (unique): {n_exon_split}\n")
             f.write(f"Median gene length (all genes): {median_split}\n")
             f.write(f"Genome size (Split): {genome_size_split}\n")
-            if gene_biotype_available:
-                f.write(f"Protein-coding genes average length: {avg_length_pc_split:.4f} bp\n")
             f.write(f"Pseudogenes average length: {avg_length_pseudogene_split:.4f} bp\n")
         else:
             f.write(f"Genes (unique): {n_genes_included}\n")
             f.write(f"Pseudogenes (unique): {n_pseudos_included}\n")
-            f.write(f"Single-exon genes (Protein-coding if available): {single_exon_genes}\n")
-            f.write(f"mRNAs (unique): {n_mrna_included}\n")
-            f.write(f"Exons (unique, Protein-coding if available): {n_exon_included}\n")
             f.write(f"Median gene length (all genes): {median_included}\n")
             f.write(f"Genome size: {genome_size_included}\n")
-            if gene_biotype_available:
-                f.write(f"Protein-coding genes average length: {avg_length_pc_included:.4f} bp\n")
             f.write(f"Pseudogenes average length: {avg_length_pseudogene_included:.4f} bp\n")
         
         f.write("\n-------------------------\n")
@@ -750,6 +882,8 @@ def run_structural(args):
             f.write(pseudo_dup_msg)
         if mrna_dup_msg:
             f.write(mrna_dup_msg)
+        if lncrna_dup_msg:
+            f.write(lncrna_dup_msg)
         if exon_dup_msg:
             f.write(exon_dup_msg)
         f.write("\n-------------------------\n")
@@ -782,11 +916,11 @@ def run_structural(args):
                 ratio_biotype = (total_bp / genome_size_included * 100) if genome_size_included else 0
                 f.write(f"  {bt}: {count} (Total bp: {total_bp}, Ratio: {ratio_biotype:.4f}%)\n")
             
-            f.write("\nAverage gene length for non-protein-coding genes (Non-Split):\n")
+            f.write("\nAverage gene length for non-protein-coding genes (Non-Split, excl. lncRNA -- see lncRNA section below):\n")
             non_pc = genes_df_excl[genes_df_excl["gene_biotype"] != "protein_coding"]
             if not non_pc.empty:
                 for bt in biotype_counts_excl.index:
-                    if bt == "protein_coding":
+                    if bt in ("protein_coding", "lncRNA"):
                         continue
                     subset = non_pc[non_pc["gene_biotype"] == bt]
                     if not subset.empty:
@@ -806,11 +940,11 @@ def run_structural(args):
                     total_bp = bp_by_biotype_split.get(bt, 0)
                     ratio_biotype = (total_bp / genome_size_split * 100) if genome_size_split else 0
                     f.write(f"  {bt}: {count} (Total bp: {total_bp}, Ratio: {ratio_biotype:.4f}%)\n")
-                f.write("\nAverage gene length for non-protein-coding genes (Split):\n")
+                f.write("\nAverage gene length for non-protein-coding genes (Split, excl. lncRNA -- see lncRNA section below):\n")
                 non_pc_split = genes_df_split_copy[genes_df_split_copy["gene_biotype"] != "protein_coding"]
                 if not non_pc_split.empty:
                     for bt in biotype_counts_split.index:
-                        if bt == "protein_coding":
+                        if bt in ("protein_coding", "lncRNA"):
                             continue
                         subset = non_pc_split[non_pc_split["gene_biotype"] == bt]
                         if not subset.empty:
@@ -820,6 +954,92 @@ def run_structural(args):
                     f.write("  No non-protein-coding genes available.\n")
         else:
             pass
+
+        f.write("\n-------------------------\n")
+        f.write("==== Protein-coding Summary ====\n")
+        if gene_biotype_available:
+            pc_lengths_for_median = genes_df_included.loc[genes_df_included["gene_biotype"] == "protein_coding", "gene_length"].tolist()
+            pc_median_length = statistics.median(pc_lengths_for_median) if pc_lengths_for_median else 0
+            median_mrna_length_included = statistics.median(mrna_lengths_included) if mrna_lengths_included else 0
+            if split_set:
+                f.write(">> Non-Split scaffolds:\n")
+            f.write(f"Protein-coding genes: {len(pc_gene_ids_included)}\n")
+            f.write(f"mRNAs (transcripts, unique): {n_mrna_included}\n")
+            f.write(f"Protein-coding exons (unique): {n_exon_included}\n")
+            f.write(f"Single-exon protein-coding genes: {single_exon_genes_included}\n")
+            f.write(f"Median protein-coding gene length: {pc_median_length} bp\n")
+            f.write(f"Average protein-coding gene length: {avg_length_pc_included:.4f} bp\n")
+            f.write(f"Max protein-coding gene length: {max_length_pc_included} bp\n")
+            f.write(f"Median mRNA (transcript, spliced) length: {median_mrna_length_included} bp\n")
+            f.write(f"Average mRNA (transcript, spliced) length: {avg_mrna_length_included:.4f} bp\n")
+            if split_set:
+                pc_lengths_split_for_median = genes_df_split.loc[genes_df_split["gene_biotype"] == "protein_coding", "gene_length"].tolist()
+                pc_median_length_split = statistics.median(pc_lengths_split_for_median) if pc_lengths_split_for_median else 0
+                median_mrna_length_split = statistics.median(mrna_lengths_split) if mrna_lengths_split else 0
+                f.write("\n>> Split scaffolds:\n")
+                f.write(f"Protein-coding genes: {len(pc_gene_ids_split)}\n")
+                f.write(f"mRNAs (transcripts, unique): {n_mrna_split}\n")
+                f.write(f"Protein-coding exons (unique): {n_exon_split}\n")
+                f.write(f"Single-exon protein-coding genes: {single_exon_genes_split}\n")
+                f.write(f"Median protein-coding gene length: {pc_median_length_split} bp\n")
+                f.write(f"Average protein-coding gene length: {avg_length_pc_split:.4f} bp\n")
+                f.write(f"Max protein-coding gene length: {max_length_pc_split} bp\n")
+                f.write(f"Median mRNA (transcript, spliced) length: {median_mrna_length_split} bp\n")
+                f.write(f"Average mRNA (transcript, spliced) length: {avg_mrna_length_split:.4f} bp\n")
+        else:
+            f.write("No gene_biotype attribute available; cannot isolate protein-coding stats.\n")
+
+        if args.protein:
+            try:
+                with open(args.protein, 'r') as pf:
+                    protein_count = sum(1 for line in pf if line.startswith('>'))
+                f.write(f"Protein FASTA total sequences: {protein_count}\n")
+            except Exception as e:
+                f.write(f"Error reading protein FASTA file: {e}\n")
+
+        f.write("\n-------------------------\n")
+        f.write("==== lncRNA Summary ====\n")
+        if gene_biotype_available and len(lncrna_gene_ids_included) > 0:
+            lncrna_lengths_for_median = genes_df_included.loc[genes_df_included["gene_biotype"] == "lncRNA", "gene_length"].tolist()
+            lncrna_median_length = statistics.median(lncrna_lengths_for_median) if lncrna_lengths_for_median else 0
+            avg_length_lncrna, max_length_lncrna = biotype_length_stats(genes_df_included, "lncRNA")
+            # Transcript (spliced, exon-sum) length -- distinct from gene length above.
+            lncrna_tx_lengths_included = transcript_spliced_lengths(exon_df_included, lncrna_tx_df_included["ID"])
+            median_lncrna_tx_length = statistics.median(lncrna_tx_lengths_included) if lncrna_tx_lengths_included else 0
+            avg_lncrna_tx_length = statistics.mean(lncrna_tx_lengths_included) if lncrna_tx_lengths_included else 0
+            if split_set:
+                f.write(">> Non-Split scaffolds:\n")
+            f.write(f"lncRNA genes: {len(lncrna_gene_ids_included)}\n")
+            f.write(f"lncRNA transcripts (lnc_RNA, unique): {n_lncrna_transcripts_included}\n")
+            f.write(f"lncRNA exons (unique): {n_lncrna_exon_included}\n")
+            f.write(f"Single-exon lncRNA genes: {single_exon_lncrna_genes_included}\n")
+            f.write(f"Median lncRNA gene length: {lncrna_median_length} bp\n")
+            f.write(f"Average lncRNA gene length: {avg_length_lncrna:.4f} bp\n")
+            f.write(f"Max lncRNA gene length: {max_length_lncrna} bp\n")
+            f.write(f"Median lncRNA transcript (spliced) length: {median_lncrna_tx_length} bp\n")
+            f.write(f"Average lncRNA transcript (spliced) length: {avg_lncrna_tx_length:.4f} bp\n")
+            if split_set:
+                if len(lncrna_gene_ids_split) > 0:
+                    lncrna_lengths_split_for_median = genes_df_split.loc[genes_df_split["gene_biotype"] == "lncRNA", "gene_length"].tolist()
+                    lncrna_median_length_split = statistics.median(lncrna_lengths_split_for_median) if lncrna_lengths_split_for_median else 0
+                    avg_length_lncrna_split, max_length_lncrna_split = biotype_length_stats(genes_df_split, "lncRNA")
+                    lncrna_tx_lengths_split = transcript_spliced_lengths(exon_df_split, lncrna_tx_df_split["ID"])
+                    median_lncrna_tx_length_split = statistics.median(lncrna_tx_lengths_split) if lncrna_tx_lengths_split else 0
+                    avg_lncrna_tx_length_split = statistics.mean(lncrna_tx_lengths_split) if lncrna_tx_lengths_split else 0
+                    f.write("\n>> Split scaffolds:\n")
+                    f.write(f"lncRNA genes: {len(lncrna_gene_ids_split)}\n")
+                    f.write(f"lncRNA transcripts (lnc_RNA, unique): {n_lncrna_transcripts_split}\n")
+                    f.write(f"lncRNA exons (unique): {n_lncrna_exon_split}\n")
+                    f.write(f"Single-exon lncRNA genes: {single_exon_lncrna_genes_split}\n")
+                    f.write(f"Median lncRNA gene length: {lncrna_median_length_split} bp\n")
+                    f.write(f"Average lncRNA gene length: {avg_length_lncrna_split:.4f} bp\n")
+                    f.write(f"Max lncRNA gene length: {max_length_lncrna_split} bp\n")
+                    f.write(f"Median lncRNA transcript (spliced) length: {median_lncrna_tx_length_split} bp\n")
+                    f.write(f"Average lncRNA transcript (spliced) length: {avg_lncrna_tx_length_split:.4f} bp\n")
+                else:
+                    f.write("\n>> Split scaffolds: no lncRNA genes found.\n")
+        else:
+            f.write("No lncRNA genes found (gene_biotype=lncRNA).\n")
 
         # ---- Non-gene Feature Coverage Section (Pseudogene and Biological Region) ----
         f.write("\n-------------------------\n")
@@ -856,67 +1076,35 @@ def run_structural(args):
         else:
             f.write("\nBiological Region Coverage: No biological_region features found\n")
         f.write("-------------------------\n")
-        
-        if args.protein:
-            try:
-                with open(args.protein, 'r') as pf:
-                    protein_count = sum(1 for line in pf if line.startswith('>'))
-                f.write(f"\nProtein FASTA total sequences: {protein_count}\n")
-            except Exception as e:
-                f.write(f"\nError reading protein FASTA file: {e}\n")
         f.write("\n==== END SUMMARY ====\n")
     # End of summary block
 
-    # BUSCO and OMArk sections remain unchanged.
-    busco_basename = args.basename
-    if (args.protein and args.busco_lineage and args.threads is not None and args.busco_out_path):
-        with open(args.protein, 'r') as pf:
-            protein_count_dummy = sum(1 for line in pf if line.startswith('>'))
-        print("Running BUSCO analysis using Docker...")
-        protein_abs = os.path.abspath(args.protein)
-        protein_dir = os.path.dirname(protein_abs)
-        host_busco_out = os.path.abspath(args.busco_out_path)
-        if args.busco_workdir:
-            mount_dir = os.path.abspath(args.busco_workdir)
-            container_busco_out = os.path.basename(host_busco_out)
-        else:
-            mount_dir = os.path.dirname(host_busco_out)
-            container_busco_out = os.path.basename(host_busco_out)
-        full_host_busco_out = os.path.join(mount_dir, container_busco_out)
-        os.makedirs(full_host_busco_out, exist_ok=True)
-        docker_cmd = [
-            "docker", "run", "--rm",
-            "-v", f"{os.path.abspath(protein_dir)}:/data",
-            "-v", f"{mount_dir}:/output",
-            "-u", "root",
-            "-w", "/output",
-            args.busco_docker_image,
-            "busco",
-            "-i", f"/data/{os.path.basename(protein_abs)}",
-            "-m", "proteins",
-            "-l", args.busco_lineage,
-            "-c", str(args.threads),
-            "-o", busco_basename,
-            "--out_path", f"/output/{container_busco_out}"
-        ]
-        result_busco = subprocess.run(docker_cmd, check=True, capture_output=True, text=True)
-        with open(qc_extra_file, 'a') as f:
-            f.write("\n=== BUSCO Analysis ===\n")
-            f.write(result_busco.stdout)
-        print("BUSCO analysis completed.")
-    if (args.omark_dir and args.protein and args.threads is not None):
-        print("Running OMArk analysis using conda run...")
-        script_dir = os.path.abspath(os.path.dirname(__file__))
-        run_omark_path = os.path.join(script_dir, "run_omark.sh")
-        omark_cmd = [
-            "conda", "run", "-n", "omark_omamer", "bash", "-c",
-            f"{run_omark_path} -i {args.protein} -base {busco_basename} -d {args.omark_dir}/{busco_basename} -t {args.threads}"
-        ]
-        result_omark = subprocess.run(omark_cmd, check=True, capture_output=True, text=True)
-        with open(qc_extra_file, 'a') as f:
-            f.write("\n=== OMArk Analysis ===\n")
-            f.write(result_omark.stdout)
-        print("OMArk analysis completed.")
+    # Gene-length histogram(s): one per biotype when gene_biotype is available
+    # (protein_coding and lncRNA lengths differ enough that a combined plot would
+    # bury lncRNA's typically-shorter distribution), otherwise one combined plot.
+    # Bin width auto-adjusts per biotype (Freedman-Diaconis, see auto_bin_size)
+    # unless the user pins one explicitly via --hist-bin-size.
+    if gene_biotype_available and not genes_df_included.empty:
+        genes_for_plot = genes_df_included.copy()
+        genes_for_plot["gene_length"] = (genes_for_plot["end"] - genes_for_plot["start"]).abs()
+
+        pc_lengths = genes_for_plot.loc[genes_for_plot["gene_biotype"] == "protein_coding", "gene_length"].tolist()
+        if pc_lengths:
+            pc_bin_size = args.hist_bin_size if args.hist_bin_size else auto_bin_size(pc_lengths)
+            plot_bar(pc_lengths, statistics.median(pc_lengths),
+                      os.path.join(outdir, f"{base}_protein_coding_gene_length.png"),
+                      pc_bin_size, "Protein-coding gene length (bp)")
+
+        lncrna_lengths = genes_for_plot.loc[genes_for_plot["gene_biotype"] == "lncRNA", "gene_length"].tolist()
+        if lncrna_lengths:
+            lncrna_bin_size = args.hist_bin_size if args.hist_bin_size else auto_bin_size(lncrna_lengths)
+            plot_bar(lncrna_lengths, statistics.median(lncrna_lengths),
+                      os.path.join(outdir, f"{base}_lncRNA_gene_length.png"),
+                      lncrna_bin_size, "lncRNA gene length (bp)")
+    elif gene_lengths:
+        bin_size = args.hist_bin_size if args.hist_bin_size else auto_bin_size(gene_lengths)
+        plot_bar(gene_lengths, median_len, os.path.join(outdir, f"{base}_gene_length.png"),
+                  bin_size, "Gene length (bp)")
 
     print(f"Done. Additional checks in '{qc_extra_file}'")
 
@@ -1263,15 +1451,14 @@ def main():
     structural_parser.add_argument("-f", "--fasta", required=True, help="Input genome FASTA file (.fna)")
     structural_parser.add_argument("-b", "--basename", required=True, help="Base name for output files")
     structural_parser.add_argument("-o", "--outdir", default=".", help="Output directory for Structural mode files (default: current directory)")
-    structural_parser.add_argument("-p", "--protein", help="Protein sequence provided for BUSCO (ex. braker.aa path)")
-    structural_parser.add_argument("--busco_lineage", help="BUSCO lineage (e.g. busco lineage)")
-    structural_parser.add_argument("-t", "--threads", type=int, help="Number of threads for BUSCO and OMArk")
-    structural_parser.add_argument("--busco_out_path", help="Full host path for BUSCO results output (this directory will be mounted under /output in the container)")
-    structural_parser.add_argument("--busco_docker_image", default="busco/busco:latest", help="Docker image for BUSCO analysis (default: busco/busco:latest)")
-    structural_parser.add_argument("--busco_workdir", help="Optional: Docker working directory to mount as /output. If provided, it is used as the container's working directory.")
-    structural_parser.add_argument("--omark_dir", help="Directory for OMArk run output (for -d option)")
+    structural_parser.add_argument("-p", "--protein", help="Protein FASTA file (used for the protein sequence count reported in the summary).")
     structural_parser.add_argument("--split_scaffolds", nargs="+",
         help="List of scaffolds/chromosomes to split out and report separately in summary statistics (e.g. mitochondria).")
+    structural_parser.add_argument("--hist-bin-size", type=int, default=None,
+        help="Bin width (bp) for the gene-length histogram(s); bins extend all the way "
+             "to the actual max length in the data, with no cutoff. Default: auto-computed "
+             "per biotype via the Freedman-Diaconis rule (see auto_bin_size()). Pass a "
+             "value here to override the auto-detection with a fixed width.")
     structural_parser.set_defaults(func=run_structural)
 
     ip = subparsers.add_parser("interpro", help="Process an InterProScan TSV file.")
