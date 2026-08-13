@@ -157,7 +157,7 @@ def main():
         base = os.path.basename(r1)
 
         if args.mode == 'isoseq':
-            sample = re.sub(r'(\.polished)?(\.hq)?\.(fastq|fq|fasta|fa)(\.gz)?$', '', base)
+            sample = re.sub(r'(\.lordec\.corrected)?(\.polished)?(\.hq)?\.(fastq|fq|fasta|fa)(\.gz)?$', '', base)
             sample = sample.replace('-', '_')
             r2 = None
             paired = False
