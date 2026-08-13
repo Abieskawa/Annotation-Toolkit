@@ -9,7 +9,10 @@ expression support → write kill lists → AGAT GFF3 filtering.
 
 import argparse
 import csv
+import glob
 import gzip
+import math
+import re
 import shutil
 import subprocess
 import sys
@@ -44,11 +47,11 @@ def split_ids(value):
 
 def read_sample_table(path):
     """
-    Read sample metadata TSV: sample<TAB>depth_class (low or normal).
-    A header row with 'sample' and 'depth_class' columns is optional.
-    Returns {sample: depth_class}.
+    Read sample metadata TSV: sample<TAB>read_type (longread or shortread).
+    A header row with 'sample' and 'read_type' columns is optional.
+    Returns {sample: read_type}.
     """
-    sample_class = {}
+    sample_type = {}
 
     with open_text(path) as fh:
         rows = [line.rstrip("\n") for line in fh if line.strip() and not line.startswith("#")]
@@ -59,9 +62,9 @@ def read_sample_table(path):
     first = rows[0].split("\t")
     lower_first = [x.strip().lower() for x in first]
 
-    if "sample" in lower_first and "depth_class" in lower_first:
+    if "sample" in lower_first and "read_type" in lower_first:
         sample_i = lower_first.index("sample")
-        class_i = lower_first.index("depth_class")
+        class_i = lower_first.index("read_type")
         data_rows = rows[1:]
     else:
         sample_i, class_i = 0, 1
@@ -73,19 +76,19 @@ def read_sample_table(path):
             sys.exit(f"ERROR: sample table row has too few columns: {line}")
 
         sample = fields[sample_i].strip()
-        depth_class = fields[class_i].strip().lower()
+        read_type = fields[class_i].strip().lower()
 
         if not sample:
             sys.exit(f"ERROR: empty sample name in sample table: {line}")
-        if depth_class not in {"low", "normal"}:
-            sys.exit(f"ERROR: depth_class must be low or normal: {line}")
+        if read_type not in {"longread", "shortread"}:
+            sys.exit(f"ERROR: read_type must be longread or shortread: {line}")
 
-        sample_class[sample] = depth_class
+        sample_type[sample] = read_type
 
-    if not sample_class:
+    if not sample_type:
         sys.exit("ERROR: no valid samples found in sample table")
 
-    return sample_class
+    return sample_type
 
 
 def read_count_matrix(path):
@@ -164,47 +167,47 @@ def format_count(value):
     return str(int(value)) if float(value).is_integer() else f"{value:.3f}"
 
 
-def classify_lnc_genes(gene_to_tx, lnc_genes, counts, sample_class, min_low, min_normal):
+def classify_lnc_genes(gene_to_tx, lnc_genes, counts, sample_type, min_longread, min_shortread):
     """Evaluate transcript support, then summarize support at lncRNA gene level."""
     gene_keep = set()
     tx_keep = set()
     rows = []
 
-    low_samples = [s for s, c in sample_class.items() if c == "low"]
-    normal_samples = [s for s, c in sample_class.items() if c == "normal"]
+    longread_samples = [s for s, c in sample_type.items() if c == "longread"]
+    shortread_samples = [s for s, c in sample_type.items() if c == "shortread"]
 
     for gene_id in sorted(lnc_genes):
         txs = sorted(gene_to_tx.get(gene_id, []))
         kept_txs = []
-        low_hit = False
-        normal_hit = False
+        longread_hit = False
+        shortread_hit = False
         best_count = 0.0
 
         for tx_id in txs:
             tx_counts = counts.get(tx_id, {})
 
-            low_ok = any(tx_counts.get(s, 0.0) >= min_low for s in low_samples)
-            normal_ok = any(tx_counts.get(s, 0.0) >= min_normal for s in normal_samples)
+            longread_ok = any(tx_counts.get(s, 0.0) >= min_longread for s in longread_samples)
+            shortread_ok = any(tx_counts.get(s, 0.0) >= min_shortread for s in shortread_samples)
 
             if tx_counts:
-                best_count = max(best_count, max(tx_counts.get(s, 0.0) for s in sample_class))
+                best_count = max(best_count, max(tx_counts.get(s, 0.0) for s in sample_type))
 
-            if low_ok or normal_ok:
+            if longread_ok or shortread_ok:
                 kept_txs.append(tx_id)
                 tx_keep.add(tx_id)
 
-            low_hit = low_hit or low_ok
-            normal_hit = normal_hit or normal_ok
+            longread_hit = longread_hit or longread_ok
+            shortread_hit = shortread_hit or shortread_ok
 
         if kept_txs:
             gene_keep.add(gene_id)
 
-        if low_hit and normal_hit:
-            category = "both_low_and_normal"
-        elif low_hit:
-            category = "low_only"
-        elif normal_hit:
-            category = "normal_only"
+        if longread_hit and shortread_hit:
+            category = "both_longread_and_shortread"
+        elif longread_hit:
+            category = "longread_only"
+        elif shortread_hit:
+            category = "shortread_only"
         elif best_count == 0:
             category = "no_reads_mapped"
         else:
@@ -216,8 +219,8 @@ def classify_lnc_genes(gene_to_tx, lnc_genes, counts, sample_class, min_low, min
             "n_kept_transcripts": len(kept_txs),
             "kept_transcripts": ",".join(kept_txs) if kept_txs else ".",
             "best_count": format_count(best_count),
-            "low_supported": int(low_hit),
-            "normal_supported": int(normal_hit),
+            "longread_supported_flag": int(longread_hit),
+            "shortread_supported_flag": int(shortread_hit),
             "category": category,
             "decision": "kept" if gene_id in gene_keep else "dropped",
         })
@@ -225,27 +228,34 @@ def classify_lnc_genes(gene_to_tx, lnc_genes, counts, sample_class, min_low, min
     return gene_keep, tx_keep, rows
 
 
-def write_summary(rows, out_tsv):
+def _ratio(n, total):
+    return "0" if total == 0 else f"{n / total:.6f}"
+
+
+def write_summary(rows, out_tsv, n_longread_samples, n_shortread_samples):
+    """n_longread_samples/n_shortread_samples are how many samples of each read type were
+    actually used — surfaced in the header so a 0 count for e.g. shortread_only reads as
+    "no shortread samples were given" rather than "shortread samples were given and found
+    nothing" when running a longread-only or shortread-only evaluation."""
     total = len(rows)
     counts = Counter(r["category"] for r in rows)
-
-    def ratio(n):
-        return "0" if total == 0 else f"{n / total:.6f}"
 
     with open(out_tsv, "w", newline="") as out:
         out.write(
             "#summary"
             f"\ttotal_lncRNA_genes={total}"
+            f"\tlongread_samples={n_longread_samples}"
+            f"\tshortread_samples={n_shortread_samples}"
             f"\tno_reads_mapped={counts['no_reads_mapped']}"
-            f"\tno_reads_mapped_ratio={ratio(counts['no_reads_mapped'])}"
-            f"\tlow_only={counts['low_only']}"
-            f"\tlow_only_ratio={ratio(counts['low_only'])}"
-            f"\tnormal_only={counts['normal_only']}"
-            f"\tnormal_only_ratio={ratio(counts['normal_only'])}"
-            f"\tboth_low_and_normal={counts['both_low_and_normal']}"
-            f"\tboth_low_and_normal_ratio={ratio(counts['both_low_and_normal'])}"
+            f"\tno_reads_mapped_ratio={_ratio(counts['no_reads_mapped'], total)}"
+            f"\tlongread_only={counts['longread_only']}"
+            f"\tlongread_only_ratio={_ratio(counts['longread_only'], total)}"
+            f"\tshortread_only={counts['shortread_only']}"
+            f"\tshortread_only_ratio={_ratio(counts['shortread_only'], total)}"
+            f"\tboth_longread_and_shortread={counts['both_longread_and_shortread']}"
+            f"\tboth_longread_and_shortread_ratio={_ratio(counts['both_longread_and_shortread'], total)}"
             f"\tbelow_threshold={counts['below_threshold']}"
-            f"\tbelow_threshold_ratio={ratio(counts['below_threshold'])}"
+            f"\tbelow_threshold_ratio={_ratio(counts['below_threshold'], total)}"
             "\n"
         )
 
@@ -255,8 +265,8 @@ def write_summary(rows, out_tsv):
             "n_kept_transcripts",
             "kept_transcripts",
             "best_count",
-            "low_supported",
-            "normal_supported",
+            "longread_supported_flag",
+            "shortread_supported_flag",
             "category",
             "decision",
         ]
@@ -410,7 +420,7 @@ def merge_count_matrices(paths, out_path):
         with open_text(path) as fh:
             first = fh.readline()
             delimiter = "," if first.count(",") > first.count("\t") else "\t"
-            fh.seek(0)
+            fh.seek(0) #skip header line
             reader = csv.reader(fh, delimiter=delimiter)
             header = next(reader)
             samples = [x.strip().strip('"') for x in header[1:]]
@@ -503,6 +513,268 @@ def require_file(path, label):
         sys.exit(f"ERROR: {label} does not exist: {path}")
 
 
+def compute_genome_sa_index_nbases(fasta_path):
+    total = 0
+    with open_text(fasta_path) as fh:
+        for line in fh:
+            if line.startswith(">"):
+                continue
+            total += len(line.strip())
+    val = int(math.log2(total) / 2 - 1)
+    return val if val < 14 else 14
+
+
+def discover_short_read_pairs(reads_dir):
+    """Replicate run_rna_analysis.py FASTQ discovery: *_R1.cleaned.fastq/fq* paired files."""
+    reads_dir = Path(reads_dir)
+    r1_files = sorted(
+        set(list(reads_dir.glob("*1.cleaned.fastq*")) + list(reads_dir.glob("*1.cleaned.fq*")))
+    )
+    pairs = []
+    for r1 in r1_files:
+        m = re.match(
+            r"^(?P<sample>.+?)(?P<mate>_R1|_1)\.cleaned\.(?P<ext>f(?:ast)?q(?:\.gz)?)$",
+            r1.name,
+        )
+        if not m:
+            print(f"Skipping unrecognized FASTQ name: {r1.name}", flush=True)
+            continue
+        sample = m.group("sample").replace("-", "_")
+        r2 = reads_dir / f"{m.group('sample')}{m.group('mate').replace('1', '2')}.cleaned.{m.group('ext')}"
+        pairs.append((sample, str(r1), str(r2) if r2.exists() else None))
+    return pairs
+
+
+def build_star_index_for_compare(genome_fasta, gtf_path, index_dir, threads, conda_exe, star_env):
+    idx_file = Path(index_dir) / "SAindex"
+    if idx_file.exists():
+        print(f"STAR index exists, skipping build: {index_dir}", flush=True)
+        return
+    Path(index_dir).mkdir(parents=True, exist_ok=True)
+    nbases = compute_genome_sa_index_nbases(genome_fasta)
+    cmd = [
+        conda_exe, "run", "-n", star_env,
+        "STAR", "--runMode", "genomeGenerate",
+        "--genomeFastaFiles", str(genome_fasta),
+        "--genomeSAindexNbases", str(nbases),
+        "--runThreadN", str(threads),
+        "--genomeDir", str(index_dir),
+        "--sjdbGTFfile", str(gtf_path),
+    ]
+    print("Building STAR index for comparison:", " ".join(cmd), flush=True)
+    subprocess.run(cmd, check=True)
+
+
+def run_star_no_bam(sample, r1, r2, genome_dir, out_dir, threads, conda_exe, star_env):
+    """Run STAR with --outSAMtype None; produces only Log.final.out, no BAM.
+    Always re-runs — never skips on existing logs — so results are never confused
+    with Log.final.out files produced by the earlier run_rna_analysis count-mapping step."""
+    Path(out_dir).mkdir(parents=True, exist_ok=True)
+    pref = str(Path(out_dir) / (sample + "_"))
+    log_path = pref + "Log.final.out"
+    cmd = [
+        conda_exe, "run", "-n", star_env,
+        "STAR", "--runMode", "alignReads",
+        "--twopassMode", "Basic",
+        "--runThreadN", str(threads),
+        "--genomeDir", str(genome_dir),
+        "--outSAMtype", "None",
+        "--outSAMstrandField", "intronMotif",
+        "--outFileNamePrefix", pref,
+    ]
+    reads_in = [r1, r2] if r2 else [r1]
+    cmd += ["--readFilesIn"] + reads_in
+    if r1.endswith(".gz"):
+        cmd += ["--readFilesCommand", "zcat"]
+    print(f"Running STAR (no BAM) for {sample}:", " ".join(cmd), flush=True)
+    subprocess.run(cmd, check=True)
+    return log_path
+
+
+def parse_star_final_log(log_path):
+    """Extract unique%, multi-loci%, and unmapped-too-short% from a STAR Log.final.out."""
+    result = {"unique_pct": None, "multi_pct": None, "unmapped_too_short_pct": None}
+    with open(log_path) as fh:
+        for line in fh:
+            line = line.strip()
+            if "Uniquely mapped reads %" in line:
+                result["unique_pct"] = float(line.split("|")[-1].strip().rstrip("%"))
+            elif "% of reads mapped to multiple loci" in line:
+                result["multi_pct"] = float(line.split("|")[-1].strip().rstrip("%"))
+            elif "% of reads unmapped: too short" in line:
+                result["unmapped_too_short_pct"] = float(line.split("|")[-1].strip().rstrip("%"))
+    return result
+
+
+def collect_star_log_map(logs_dir):
+    """Return {sample_name: log_path} for all Log.final.out files in a directory."""
+    sample_logs = {}
+    for log_path in Path(logs_dir).glob("*Log.final.out"):
+        sample = re.sub(r"_(?:2pass)?Log\.final\.out$", "", log_path.name)
+        sample_logs[sample] = str(log_path)
+    return sample_logs
+
+
+def write_mapping_rate_comparison(rows, out_path):
+    fields = [
+        "sample",
+        "braker_only_unique_pct",
+        "clean_lncRNA_plus_braker_unique_pct",
+        "unique_pct_difference",
+        "braker_only_multi_pct",
+        "clean_lncRNA_plus_braker_multi_pct",
+        "multi_pct_difference",
+        "braker_only_unmapped_too_short_pct",
+        "clean_lncRNA_plus_braker_unmapped_too_short_pct",
+        "unmapped_too_short_pct_difference",
+    ]
+    with open(out_path, "w", newline="") as out:
+        writer = csv.DictWriter(out, fieldnames=fields, delimiter="\t")
+        writer.writeheader()
+        writer.writerows(rows)
+    print(f"Wrote mapping rate comparison TSV: {out_path}", flush=True)
+
+
+def build_kill_lists_and_clean_gff3(label, gene_keep, tx_keep, lnc_genes, gene_to_tx,
+                                     lncrna_for_filtering, out_prefix, agat_env, conda_exe):
+    """Write kill lists + run AGAT to produce one cleaned GFF3 for one support
+    definition (label = 'or_support' or 'and_support'; label = '' for a single-variant
+    run — e.g. longread-only or shortread-only — where there's no OR/AND distinction to
+    make, so the plain unsuffixed names from before the OR/AND split are used)."""
+    unsupported_genes = set(lnc_genes) - set(gene_keep)
+
+    all_lnc_txs = {tx for gene_id in lnc_genes for tx in gene_to_tx.get(gene_id, set())}
+    unsupported_txs = all_lnc_txs - set(tx_keep)
+
+    partial_kill_txs = {
+        tx for gene_id in gene_keep
+        for tx in gene_to_tx.get(gene_id, set())
+        if tx not in tx_keep
+    }
+    agat_kill = unsupported_genes | partial_kill_txs
+
+    suffix = f".{label}" if label else ""
+    out_gene_kill = f"{out_prefix}.unsupported_lncRNA_gene_ids{suffix}.txt"
+    out_tx_kill   = f"{out_prefix}.unsupported_lncRNA_transcript_ids{suffix}.txt"
+    out_kill      = f"{out_prefix}.lncRNA_kill_list{suffix}.txt"
+    out_gff3      = f"{out_prefix}.cleaned_lncRNA{suffix}.gff3"
+
+    write_id_list(unsupported_genes, out_gene_kill)
+    write_id_list(unsupported_txs,   out_tx_kill)
+    write_id_list(agat_kill,          out_kill)
+
+    run_agat_kill_filter(
+        input_gff3=lncrna_for_filtering,
+        kill_list=out_kill,
+        out_gff3=out_gff3,
+        agat_env=agat_env,
+        conda_exe=conda_exe,
+    )
+
+    return {
+        "label": label,
+        "out_gene_kill": out_gene_kill,
+        "out_tx_kill": out_tx_kill,
+        "out_kill": out_kill,
+        "out_gff3": out_gff3,
+        "unsupported_genes": unsupported_genes,
+        "partial_kill_txs": partial_kill_txs,
+    }
+
+
+def _format_pct(stats, key):
+    v = stats.get(key)
+    return "NA" if v is None else f"{v:.4f}"
+
+
+def _format_pct_diff(a_stats, b_stats, key):
+    a = a_stats.get(key)
+    b = b_stats.get(key)
+    return "NA" if (a is None or b is None) else f"{b - a:.4f}"
+
+
+def run_mapping_comparison(label, cleaned_gff3, out_prefix, braker_gff3, genome_fasta,
+                            short_reads_dir, braker_star_logs_dir, rna_threads,
+                            agat_env, rna_analysis_env, conda_exe):
+    """Combine cleaned_gff3 + BRAKER, build a STAR index, remap all short reads, and
+    compare unique/multi/unmapped-too-short % against BRAKER-only STAR logs.
+
+    Runs once per support-definition label ('or_support'/'and_support') so the two
+    comparisons never share an output tree. label='' (single-variant run) reverts to
+    the plain unsuffixed names from before the OR/AND split.
+    """
+    tag = f"_{label}" if label else ""
+    compare_dir  = f"{out_prefix}_mapping_compare_clean_lncRNA{tag}_braker"
+    compare_gff3 = f"{out_prefix}.compare_clean_lncRNA{tag}_braker.gff3"
+    compare_gtf  = f"{out_prefix}.compare_clean_lncRNA{tag}_braker.gtf"
+
+    if not Path(compare_gff3).exists():
+        combine_gff3(cleaned_gff3, braker_gff3, compare_gff3)
+        print(f"Compare GFF3{f' ({label})' if label else ''}: {compare_gff3}", flush=True)
+    else:
+        print(f"Compare GFF3 exists, skipping: {compare_gff3}", flush=True)
+
+    if not Path(compare_gtf).exists():
+        run_gff2gtf(compare_gff3, compare_gtf, agat_env, conda_exe)
+    else:
+        print(f"Compare GTF exists, skipping: {compare_gtf}", flush=True)
+
+    compare_index = str(Path(compare_dir) / "STAR_index")
+    build_star_index_for_compare(
+        genome_fasta=genome_fasta,
+        gtf_path=compare_gtf,
+        index_dir=compare_index,
+        threads=rna_threads,
+        conda_exe=conda_exe,
+        star_env=rna_analysis_env,
+    )
+
+    all_pairs = discover_short_read_pairs(short_reads_dir)
+    if not all_pairs:
+        print(f"WARNING: no short-read FASTQ pairs found; skipping mapping rate comparison"
+              f"{f' ({label})' if label else ''}.", flush=True)
+        return None
+
+    new_log_map = {}
+    for sample, r1, r2 in all_pairs:
+        log_path = run_star_no_bam(
+            sample=sample, r1=r1, r2=r2,
+            genome_dir=compare_index,
+            out_dir=compare_dir,
+            threads=rna_threads,
+            conda_exe=conda_exe,
+            star_env=rna_analysis_env,
+        )
+        new_log_map[sample] = log_path
+
+    braker_log_map = collect_star_log_map(braker_star_logs_dir)
+    if not braker_log_map:
+        print(f"WARNING: no Log.final.out files found in {braker_star_logs_dir}; skipping"
+              f"{f' ({label})' if label else ''}.", flush=True)
+        return None
+
+    rows = []
+    for sample in sorted(set(braker_log_map) | set(new_log_map)):
+        bs = parse_star_final_log(braker_log_map[sample]) if sample in braker_log_map else {}
+        ns = parse_star_final_log(new_log_map[sample])    if sample in new_log_map    else {}
+        rows.append({
+            "sample":                                            sample,
+            "braker_only_unique_pct":                            _format_pct(bs, "unique_pct"),
+            "clean_lncRNA_plus_braker_unique_pct":               _format_pct(ns, "unique_pct"),
+            "unique_pct_difference":                             _format_pct_diff(bs, ns, "unique_pct"),
+            "braker_only_multi_pct":                             _format_pct(bs, "multi_pct"),
+            "clean_lncRNA_plus_braker_multi_pct":                _format_pct(ns, "multi_pct"),
+            "multi_pct_difference":                              _format_pct_diff(bs, ns, "multi_pct"),
+            "braker_only_unmapped_too_short_pct":                _format_pct(bs, "unmapped_too_short_pct"),
+            "clean_lncRNA_plus_braker_unmapped_too_short_pct":   _format_pct(ns, "unmapped_too_short_pct"),
+            "unmapped_too_short_pct_difference":                 _format_pct_diff(bs, ns, "unmapped_too_short_pct"),
+        })
+
+    out_comparison = f"{out_prefix}.mapping_rate_comparison{f'.{label}' if label else ''}.tsv"
+    write_mapping_rate_comparison(rows, out_comparison)
+    return out_comparison
+
+
 def build_parser():
     ap = argparse.ArgumentParser(
         description=(
@@ -518,27 +790,40 @@ def build_parser():
                          "so reads are quantified against both protein-coding and lncRNA genes. "
                          "Combined file is written to <out-prefix>.combined_annotation.gff3.")
     ap.add_argument("--samples", required=True,
-                    help="Sample metadata TSV with sample and depth_class columns; depth_class is low or normal.")
+                    help="Sample metadata TSV with sample and read_type columns; read_type is longread or shortread.")
     ap.add_argument("--out-prefix", required=True,
                     help="Output prefix.")
 
-    ap.add_argument("--min-low", type=float, default=1,
-                    help="Minimum transcript count in a low-depth sample. Default: 1.")
-    ap.add_argument("--min-normal", type=float, default=5,
-                    help="Minimum transcript count in a normal-depth sample. Default: 5.")
+    ap.add_argument("--min-longread", type=float, default=1,
+                    help="Minimum transcript count in a long-read (IsoSeq) sample. Default: 1.")
+    ap.add_argument("--min-shortread", type=float, default=5,
+                    help="Minimum transcript count in a short-read (Illumina) sample. Default: 5.")
 
     ap.add_argument("--genome-fasta", default=None,
                     help="Genome FASTA. Required when --isoseq-reads-dir or --short-reads-dir is used.")
     ap.add_argument("--isoseq-reads-dir", default=None,
                     help="Directory of polished IsoSeq FASTA/FASTQ files. "
-                         "Only samples listed as 'low' in --samples are processed.")
+                         "Only samples listed as 'longread' in --samples are processed. "
+                         "May be used alone (longread-only run, no --short-reads-dir) — --samples "
+                         "then only needs 'longread' rows, and 'and_support' (needs both longread and "
+                         "shortread evidence) will end up empty.")
     ap.add_argument("--short-reads-dir", default=None,
                     help="Directory of paired Illumina FASTQ files. "
-                         "Only samples listed as 'normal' in --samples are processed.")
+                         "Only samples listed as 'shortread' in --samples are processed. "
+                         "May be used alone (shortread-only run, no --isoseq-reads-dir) — --samples "
+                         "then only needs 'shortread' rows, and 'and_support' (needs both longread and "
+                         "shortread evidence) will end up empty.")
     ap.add_argument("--rna-analysis-env", default=None,
                     help="Conda environment name for run_rna_analysis.py.")
     ap.add_argument("--rna-threads", type=int, default=16,
                     help="Threads for STAR/minimap2/StringTie. Default: 16.")
+
+    ap.add_argument("--braker-star-logs-dir", default=None,
+                    help="Directory containing BRAKER-only STAR Log.final.out files. "
+                         "Only used for the STAR mapping-rate comparison, which additionally requires "
+                         "--braker-gff3, --short-reads-dir, --rna-analysis-env, and --genome-fasta. "
+                         "The comparison is skipped (with a message) if any of these are missing — "
+                         "e.g. when running with only low-depth/isoseq samples and no short reads.")
 
     ap.add_argument("--agat-env", required=True,
                     help="Conda environment name containing AGAT, e.g. agat or assembly_annotation.")
@@ -556,10 +841,10 @@ def main():
 
     require_file(args.gff3, "lncRNA GFF3")
     require_file(args.samples, "sample metadata")
-    sample_class = read_sample_table(args.samples)
+    sample_type = read_sample_table(args.samples)
 
-    low_samples    = [s for s, c in sample_class.items() if c == "low"]
-    normal_samples = [s for s, c in sample_class.items() if c == "normal"]
+    longread_samples = [s for s, c in sample_type.items() if c == "longread"]
+    shortread_samples = [s for s, c in sample_type.items() if c == "shortread"]
 
     # --- deduplicate lncRNA against BRAKER4, then build combined annotation ---
     lncrna_for_filtering = args.gff3
@@ -605,8 +890,8 @@ def main():
             print(f"GTF already exists, skipping conversion: {combined_gtf}", flush=True)
 
     if args.isoseq_reads_dir:
-        if not low_samples:
-            sys.exit("ERROR: --isoseq-reads-dir provided but no 'low' samples found in --samples")
+        if not longread_samples:
+            sys.exit("ERROR: --isoseq-reads-dir provided but no 'longread' samples found in --samples")
         require_file(args.isoseq_reads_dir, "isoseq reads dir")
         isoseq_out    = str(out_prefix) + "_rna_isoseq"
         isoseq_counts = str(Path(isoseq_out) / "transcript_counts" / "transcript_count_matrix.csv")
@@ -615,14 +900,14 @@ def main():
             reads_dir=args.isoseq_reads_dir, genome_fasta=args.genome_fasta,
             annotation_gtf=combined_gtf, out_dir=isoseq_out,
             mode="isoseq", threads=args.rna_threads, lowthroughput=True,
-            conda_exe=args.conda_exe, sample_names=low_samples,
+            conda_exe=args.conda_exe, sample_names=longread_samples,
         )
         _mv_gene_matrix(Path(isoseq_out))
         count_paths.append(isoseq_counts)
 
     if args.short_reads_dir:
-        if not normal_samples:
-            sys.exit("ERROR: --short-reads-dir provided but no 'normal' samples found in --samples")
+        if not shortread_samples:
+            sys.exit("ERROR: --short-reads-dir provided but no 'shortread' samples found in --samples")
         require_file(args.short_reads_dir, "short reads dir")
         illumina_out    = str(out_prefix) + "_rna_illumina"
         illumina_counts = str(Path(illumina_out) / "transcript_counts" / "transcript_count_matrix.csv")
@@ -631,7 +916,7 @@ def main():
             reads_dir=args.short_reads_dir, genome_fasta=args.genome_fasta,
             annotation_gtf=combined_gtf, out_dir=illumina_out,
             mode="short-read-RNA", threads=args.rna_threads, lowthroughput=False,
-            conda_exe=args.conda_exe, sample_names=normal_samples,
+            conda_exe=args.conda_exe, sample_names=shortread_samples,
         )
         _mv_gene_matrix(Path(illumina_out))
         count_paths.append(illumina_counts)
@@ -646,7 +931,7 @@ def main():
 
     count_matrix, count_samples = read_count_matrix(counts_path)
 
-    missing = sorted(set(sample_class) - set(count_samples))
+    missing = sorted(set(sample_type) - set(count_samples))
     if missing:
         sys.exit("ERROR: samples missing from count matrix: " + ",".join(missing))
 
@@ -656,65 +941,98 @@ def main():
         gene_to_tx=gene_to_tx,
         lnc_genes=lnc_genes,
         counts=count_matrix,
-        sample_class=sample_class,
-        min_low=args.min_low,
-        min_normal=args.min_normal,
+        sample_type=sample_type,
+        min_longread=args.min_longread,
+        min_shortread=args.min_shortread,
     )
+
+    # Stricter support definition: gene must have longread AND shortread support (a subset
+    # of gene_keep/tx_keep, which only require longread OR shortread).
+    and_gene_keep = {r["gene_id"] for r in rows if r["category"] == "both_longread_and_shortread"}
+    and_tx_keep = {tx for g in and_gene_keep for tx in gene_to_tx.get(g, set()) if tx in tx_keep}
+
+    # and_support needs evidence from both read types — with only one type present,
+    # 'category' can never be "both_longread_and_shortread", so it would always come out empty.
+    # Skip generating it entirely rather than writing out empty/meaningless files.
+    have_both_classes = bool(longread_samples) and bool(shortread_samples)
 
     out_summary = str(out_prefix) + ".lncRNA_filter_summary.tsv"
-    out_gene_kill = str(out_prefix) + ".unsupported_lncRNA_gene_ids.txt"
-    out_tx_kill   = str(out_prefix) + ".unsupported_lncRNA_transcript_ids.txt"
-    out_kill      = str(out_prefix) + ".lncRNA_kill_list.txt"
-    out_gff3      = str(out_prefix) + ".cleaned_lncRNA.gff3"
+    write_summary(rows, out_summary, len(longread_samples), len(shortread_samples))
 
-    # Genes whose every transcript is below threshold — remove the whole gene entry.
-    unsupported_genes = set(lnc_genes) - set(gene_keep)
-
-    # All transcripts below threshold (reference file, superset of what goes to AGAT).
-    all_lnc_txs = {tx for gene_id in lnc_genes for tx in gene_to_tx.get(gene_id, set())}
-    unsupported_txs = all_lnc_txs - set(tx_keep)
-
-    # AGAT kill list (mixed):
-    #   • gene IDs for genes with zero supported transcripts → AGAT removes gene + all descendants
-    #   • transcript IDs for transcripts from partially-kept genes → AGAT removes transcript + exons only,
-    #     leaving the gene entry and its surviving transcripts intact
-    partial_kill_txs = {
-        tx for gene_id in gene_keep
-        for tx in gene_to_tx.get(gene_id, set())
-        if tx not in tx_keep
-    }
-    agat_kill = unsupported_genes | partial_kill_txs
-
-    write_summary(rows, out_summary)
-    write_id_list(unsupported_genes, out_gene_kill)
-    write_id_list(unsupported_txs,   out_tx_kill)
-    write_id_list(agat_kill,          out_kill)
-
-    run_agat_kill_filter(
-        input_gff3=lncrna_for_filtering,
-        kill_list=out_kill,
-        out_gff3=out_gff3,
-        agat_env=args.agat_env,
-        conda_exe=args.conda_exe,
+    # With both read types present there's a real OR-vs-AND distinction to make, so both
+    # get suffixed names. With only one read type, OR degenerates to "the only filter" and
+    # AND is impossible — so just use the plain unsuffixed names from before the split.
+    or_result = build_kill_lists_and_clean_gff3(
+        label="or_support" if have_both_classes else "", gene_keep=gene_keep, tx_keep=tx_keep,
+        lnc_genes=lnc_genes, gene_to_tx=gene_to_tx,
+        lncrna_for_filtering=lncrna_for_filtering, out_prefix=out_prefix,
+        agat_env=args.agat_env, conda_exe=args.conda_exe,
     )
+    and_result = None
+    if have_both_classes:
+        and_result = build_kill_lists_and_clean_gff3(
+            label="and_support", gene_keep=and_gene_keep, tx_keep=and_tx_keep,
+            lnc_genes=lnc_genes, gene_to_tx=gene_to_tx,
+            lncrna_for_filtering=lncrna_for_filtering, out_prefix=out_prefix,
+            agat_env=args.agat_env, conda_exe=args.conda_exe,
+        )
+    results = [r for r in (or_result, and_result) if r is not None]
+
+    # --- STAR mapping-rate comparison (optional: needs short-read + BRAKER evidence;
+    #     skipped for a longread-only run since it has no short reads to remap) ---
+    _cmp_missing = []
+    if not args.braker_gff3:           _cmp_missing.append("--braker-gff3")
+    if not args.short_reads_dir:       _cmp_missing.append("--short-reads-dir")
+    if not args.rna_analysis_env:      _cmp_missing.append("--rna-analysis-env")
+    if not args.genome_fasta:          _cmp_missing.append("--genome-fasta")
+    if not args.braker_star_logs_dir:  _cmp_missing.append("--braker-star-logs-dir")
+
+    comparisons = {}
+    if not _cmp_missing:
+        for result in results:
+            comparisons[result["label"]] = run_mapping_comparison(
+                label=result["label"],
+                cleaned_gff3=result["out_gff3"],
+                out_prefix=out_prefix,
+                braker_gff3=args.braker_gff3,
+                genome_fasta=args.genome_fasta,
+                short_reads_dir=args.short_reads_dir,
+                braker_star_logs_dir=args.braker_star_logs_dir,
+                rna_threads=args.rna_threads,
+                agat_env=args.agat_env,
+                rna_analysis_env=args.rna_analysis_env,
+                conda_exe=args.conda_exe,
+            )
 
     print("DONE", flush=True)
-    print(f"Input lncRNA genes:         {len(lnc_genes)}", flush=True)
-    print(f"Kept lncRNA genes:          {len(gene_keep)}", flush=True)
-    print(f"Kept transcripts:           {len(tx_keep)}", flush=True)
-    print(f"Removed genes (no support): {len(unsupported_genes)}", flush=True)
-    print(f"Removed transcripts (partial genes): {len(partial_kill_txs)}", flush=True)
+    print(f"Input lncRNA genes:              {len(lnc_genes)}", flush=True)
+    if have_both_classes:
+        print(f"Kept lncRNA genes (OR):          {len(gene_keep)}", flush=True)
+        print(f"Kept transcripts (OR):           {len(tx_keep)}", flush=True)
+        print(f"Kept lncRNA genes (AND):         {len(and_gene_keep)}", flush=True)
+        print(f"Kept transcripts (AND):          {len(and_tx_keep)}", flush=True)
+    else:
+        print(f"Kept lncRNA genes:                {len(gene_keep)}", flush=True)
+        print(f"Kept transcripts:                 {len(tx_keep)}", flush=True)
     if combined_gff3:
-        print(f"Combined annotation GFF3:   {combined_gff3}", flush=True)
+        print(f"Combined annotation GFF3:        {combined_gff3}", flush=True)
     if combined_gtf:
-        print(f"Combined annotation GTF:    {combined_gtf}", flush=True)
-    print(f"Count matrix used:          {counts_path}", flush=True)
-    print(f"AGAT env:                   {args.agat_env}", flush=True)
-    print(f"Summary:                    {out_summary}", flush=True)
-    print(f"Unsupported gene IDs:       {out_gene_kill}", flush=True)
-    print(f"Unsupported transcript IDs: {out_tx_kill}", flush=True)
-    print(f"AGAT kill list:             {out_kill}", flush=True)
-    print(f"Cleaned GFF3:               {out_gff3}", flush=True)
+        print(f"Combined annotation GTF:         {combined_gtf}", flush=True)
+    print(f"Count matrix used:               {counts_path}", flush=True)
+    print(f"AGAT env:                        {args.agat_env}", flush=True)
+    print(f"Summary:                         {out_summary}", flush=True)
+    _print_tag = {"or_support": "[OR] ", "and_support": "[AND] "}
+    for result in results:
+        label = result["label"]
+        tag = _print_tag.get(label, "")
+        print(f"{tag}Removed genes (no support):           {len(result['unsupported_genes'])}", flush=True)
+        print(f"{tag}Removed transcripts (partial genes):  {len(result['partial_kill_txs'])}", flush=True)
+        print(f"{tag}Unsupported gene IDs:       {result['out_gene_kill']}", flush=True)
+        print(f"{tag}Unsupported transcript IDs: {result['out_tx_kill']}", flush=True)
+        print(f"{tag}AGAT kill list:             {result['out_kill']}", flush=True)
+        print(f"{tag}Cleaned GFF3:               {result['out_gff3']}", flush=True)
+        if comparisons.get(label):
+            print(f"{tag}Mapping rate comparison:    {comparisons[label]}", flush=True)
 
 
 if __name__ == "__main__":
