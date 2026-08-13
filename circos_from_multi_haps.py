@@ -368,8 +368,12 @@ class DualGenomeCircos:
         return max(1, int(round(G))), S / n_sectors_with_gaps
 
     def build_sectors_with_gaps(self, A_sizes: Dict[str,int], B_sizes: Dict[str,int]
-                                ) -> Tuple[OrderedDict, Dict[str,bool], str, str, float]:
+                                ) -> Tuple[OrderedDict, Dict[str,bool], Optional[str], Optional[str], float]:
         A_names = list(A_sizes.keys()); B_names = list(B_sizes.keys())
+        if not B_names:
+            sectors = OrderedDict(A_sizes)
+            sector2clockwise = {k: True for k in A_names}
+            return sectors, sector2clockwise, None, None, self.sector_space
         total_bp_real = sum(A_sizes.values()) + sum(B_sizes.values())
         N = len(A_names) + len(B_names) + 2  # +2 gap sectors
         gap_bp, sector_space = self.compute_gap_bp(total_bp_real, self.group_gap_deg, self.sector_space, N)
@@ -529,7 +533,8 @@ class DualGenomeCircos:
                         sector2clockwise=sector2clockwise)
 
         tick_ring_width = 0.9
-        k2 = self.outer_radius - (self.group_band_width + tick_ring_width)
+        band_reserved = self.group_band_width if B_sizes else 0.0
+        k2 = self.outer_radius - (band_reserved + tick_ring_width)
         k1 = k2 - self.karyo_thick
         data_outer = k1 - self.karyo_gap
         total_th = sum(track_heights) + self.track_gap*(len(track_heights)-1)
@@ -553,7 +558,7 @@ class DualGenomeCircos:
 
             self.draw_karyotype_and_label(sector, k1, k2, key2color[canonical_pair_key(seq)], short_label(seq))
 
-            tick_r1 = k2 + self.group_band_width
+            tick_r1 = k2 + band_reserved
             tick_r2 = tick_r1 + tick_ring_width
             self.draw_tick_ring(sector, tick_r1, tick_r2, L)
 
@@ -564,10 +569,11 @@ class DualGenomeCircos:
 
             self.draw_data_tracks(sector, rings, tracks, track_colors, gc_bins, gene_bins, rep_bins, seq_len)
 
-        hap1_lim = self.deg_lim_for(circos, A_names)
-        hap2_lim = self.deg_lim_for(circos, B_names)
-        if hap1_lim: self.draw_group_segment(circos, k2, "hap1", hap1_lim, self.groupA_color)
-        if hap2_lim: self.draw_group_segment(circos, k2, "hap2", hap2_lim, self.groupB_color)
+        if B_sizes:
+            hap1_lim = self.deg_lim_for(circos, A_names)
+            hap2_lim = self.deg_lim_for(circos, B_names)
+            if hap1_lim: self.draw_group_segment(circos, k2, "hap1", hap1_lim, self.groupA_color)
+            if hap2_lim: self.draw_group_segment(circos, k2, "hap2", hap2_lim, self.groupB_color)
 
         if links:
             link_r = max(0.0, data_r1 - 2.0)
@@ -592,9 +598,9 @@ def main():
     ap.add_argument("--A_fasta", required=True)
     ap.add_argument("--A_gff",   required=True)
     ap.add_argument("--A_repeatout", help="RepeatMasker .out for A")
-    # Genome B (inner: hap2)
-    ap.add_argument("--B_fasta", required=True)
-    ap.add_argument("--B_gff",   required=True)
+    # Genome B (inner: hap2). Omit --B_fasta for single-genome mode (one ring, no RBH links).
+    ap.add_argument("--B_fasta", help="Omit for single-genome mode")
+    ap.add_argument("--B_gff",   help="Required if --B_fasta is given")
     ap.add_argument("--B_repeatout", help="RepeatMasker .out for B")
 
     # Tracks & data
@@ -610,8 +616,8 @@ def main():
     ap.add_argument("--A_seqids", help="Optional list (one per line) to subset/reorder A")
     ap.add_argument("--B_seqids", help="Optional list (one per line) to subset/reorder B")
 
-    # RBH links
-    ap.add_argument("--rbh_tsv", required=True, help="MMseqs2 RBH table (first two columns query,target)")
+    # RBH links (dual-genome mode only)
+    ap.add_argument("--rbh_tsv", help="MMseqs2 RBH table (first two columns query,target); required if --B_fasta is given")
     ap.add_argument("--A_map", help="2-col TSV mapping: hap1_protein_id -> GFF feature ID")
     ap.add_argument("--B_map", help="2-col TSV mapping: hap2_protein_id -> GFF feature ID")
     ap.add_argument("--max_links", type=int, default=50000)
@@ -647,6 +653,16 @@ def main():
 
     args = ap.parse_args()
 
+    single_genome = args.B_fasta is None
+    if single_genome:
+        if args.B_gff or args.B_repeatout or args.rbh_tsv or args.B_map:
+            sys.exit("Error: --B_gff/--B_repeatout/--rbh_tsv/--B_map require --B_fasta (dual-genome mode)")
+    else:
+        if not args.B_gff:
+            sys.exit("Error: --B_gff is required when --B_fasta is given")
+        if not args.rbh_tsv:
+            sys.exit("Error: --rbh_tsv is required when --B_fasta is given")
+
     both_ids = read_ids(args.seqids)
     A_order = read_ids(args.A_seqids) or both_ids
     B_order = read_ids(args.B_seqids) or both_ids
@@ -658,7 +674,7 @@ def main():
 
     print("[INFO] Reading FASTA lengths…")
     A_all = fasta_lengths(args.A_fasta)
-    B_all = fasta_lengths(args.B_fasta)
+    B_all = fasta_lengths(args.B_fasta) if not single_genome else {}
     A_names = A_order if A_order else sorted(A_all)
     B_names = B_order if B_order else sorted(B_all)
     A_sizes = OrderedDict((x, A_all[x]) for x in A_names if x in A_all)
@@ -668,43 +684,46 @@ def main():
     print("[INFO] Computing GC% windows…")
     W = args.window
     A_gc = gc_windows_from_fasta(args.A_fasta, W, A_set)
-    B_gc = gc_windows_from_fasta(args.B_fasta, W, B_set)
+    B_gc = gc_windows_from_fasta(args.B_fasta, W, B_set) if not single_genome else {}
 
     print("[INFO] Binning gene starts…")
     A_starts = read_gff_starts(args.A_gff, args.biotype, args.feature, args.exclude_biotype, A_set)
-    B_starts = read_gff_starts(args.B_gff, args.biotype, args.feature, args.exclude_biotype, B_set)
+    B_starts = read_gff_starts(args.B_gff, args.biotype, args.feature, args.exclude_biotype, B_set) if not single_genome else {}
     A_gene_bins = {seq: bins_from_starts(A_starts.get(seq,[]), W, A_sizes[seq]) for seq in A_sizes}
     B_gene_bins = {seq: bins_from_starts(B_starts.get(seq,[]), W, B_sizes[seq]) for seq in B_sizes}
 
     print("[INFO] Reading RepeatMasker…")
     rep_classes = [t.split(":",1)[1] for t in tracks if t.startswith("repeat:")]
     A_rep_bins = read_repeatmasker_multi(args.A_repeatout, rep_classes, W, A_set)
-    B_rep_bins = read_repeatmasker_multi(args.B_repeatout, rep_classes, W, B_set)
+    B_rep_bins = read_repeatmasker_multi(args.B_repeatout, rep_classes, W, B_set) if not single_genome else {}
 
-    print("[INFO] Building RBH link list…")
-    pairs = load_pairs_tsv(args.rbh_tsv)[:args.max_links]
-    A_idx = index_gff_midpoints(args.A_gff, A_set)
-    B_idx = index_gff_midpoints(args.B_gff, B_set)
-    A_map = load_map(args.A_map)
-    B_map = load_map(args.B_map)
+    links = []
+    if single_genome:
+        print("[INFO] Single-genome mode: skipping RBH link list")
+    else:
+        print("[INFO] Building RBH link list…")
+        pairs = load_pairs_tsv(args.rbh_tsv)[:args.max_links]
+        A_idx = index_gff_midpoints(args.A_gff, A_set)
+        B_idx = index_gff_midpoints(args.B_gff, B_set)
+        A_map = load_map(args.A_map)
+        B_map = load_map(args.B_map)
 
-    A_mapper = Mapper(A_map, A_idx)
-    B_mapper = Mapper(B_map, B_idx)
+        A_mapper = Mapper(A_map, A_idx)
+        B_mapper = Mapper(B_map, B_idx)
 
-    links=[]
-    skipped=0
-    for q,t in pairs:
-        fq = A_mapper.map_one(q); ft = B_mapper.map_one(t)
-        if fq is None or ft is None or fq not in A_idx or ft not in B_idx:
-            skipped+=1; continue
-        s1,p1,str1 = A_idx[fq]
-        s2,p2,str2 = B_idx[ft]
-        if s1 not in A_set or s2 not in B_set: continue
-        inv = (str1 != str2)
-        links.append((s1,p1,s2,p2,inv))
-    if skipped:
-        print(f"[WARN] RBH pairs without GFF mapping skipped: {skipped}", file=sys.stderr)
-    print(f"[INFO] RBH links retained: {len(links)}")
+        skipped=0
+        for q,t in pairs:
+            fq = A_mapper.map_one(q); ft = B_mapper.map_one(t)
+            if fq is None or ft is None or fq not in A_idx or ft not in B_idx:
+                skipped+=1; continue
+            s1,p1,str1 = A_idx[fq]
+            s2,p2,str2 = B_idx[ft]
+            if s1 not in A_set or s2 not in B_set: continue
+            inv = (str1 != str2)
+            links.append((s1,p1,s2,p2,inv))
+        if skipped:
+            print(f"[WARN] RBH pairs without GFF mapping skipped: {skipped}", file=sys.stderr)
+        print(f"[INFO] RBH links retained: {len(links)}")
 
     plotter = DualGenomeCircos(
         sector_space=args.sector_space, group_gap_deg=args.group_gap_deg,
