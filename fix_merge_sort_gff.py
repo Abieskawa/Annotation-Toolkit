@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Combined GFF tool:  
-  - Fixes GFF from various sources (infernal, trnascan‑se, braker3, mitos, gb/gbf (mitohifi, mitoz)) to create 
+  - Fixes GFF from various sources (infernal, trnascan‑se, braker4, mitos, gb/gbf (mitohifi, mitoz)) to create
     gene/child/exon hierarchies and ensures only 9 columns with a single "##gff-version 3".
   - Processes all input files (provided via -I) and writes intermediate <basename>_fix.gff files, 
     then merges them into one merged_fix.gff.
@@ -334,7 +334,7 @@ def convert_tblout_to_gff(lines, args):
     
     return accepted, dropped
 
-def fix_braker3(lines, args):
+def fix_braker4(lines, args):
     new_lines = []
     prefix = f"{args.basename}_" if args.basename else ""
 
@@ -353,6 +353,11 @@ def fix_braker3(lines, args):
 
         seq, src, feat, start, end, score, strand, phase, attr = parts
         attrs = parse_attrs(attr) if attr and attr != "." else {}
+
+        # BRAKER4 emits "transcript" for the mRNA-level feature; normalize to "mRNA"
+        # so downstream tools (eva_annotation.py's type=='mRNA' filters, etc.) see it.
+        if feat.lower() == "transcript":
+            feat = "mRNA"
 
         # 1) add default gene_biotype
         if feat.lower() == "gene" and "gene_biotype" not in attrs:
@@ -693,6 +698,7 @@ def fix_gb_origin_lines(lines, args):
     
 def fix_lncrna(lines, args):
     src = getattr(args, 'lncrna_source', None)
+    prefix = f"{args.basename}_" if args.basename else ""
     out = []
     for line in lines:
         line = line.rstrip('\n')
@@ -706,21 +712,33 @@ def fix_lncrna(lines, args):
         feat_l = parts[2].lower()
         if src:
             parts[1] = src
-        if feat_l == 'gene':
-            attrs = parse_attrs(parts[8])
-            if 'gene_biotype' not in attrs:
-                attrs['gene_biotype'] = 'lncRNA'
-            parts[8] = reconst_attrs(attrs)
-        elif feat_l == 'rna':
+        if feat_l == 'rna':
             parts[2] = 'lnc_RNA'
+            feat_l = 'lnc_rna'
+
+        attrs = parse_attrs(parts[8])
+
+        # 1) add default gene_biotype
+        if feat_l == 'gene' and 'gene_biotype' not in attrs:
+            attrs['gene_biotype'] = 'lncRNA'
+
+        # 2) add basename prefix where needed, same as fix_braker4, so the whole
+        # gene/lnc_RNA/exon hierarchy is namespaced consistently with every other
+        # merged source instead of keeping bare MSTRG./agat-* IDs.
+        if prefix:
+            for key in ("ID", "Parent", "gene_id", "transcript_id"):
+                if key in attrs and not attrs[key].startswith(prefix):
+                    attrs[key] = f"{prefix}{attrs[key]}"
+
+        parts[8] = reconst_attrs(attrs) if attrs else "."
         out.append('\t'.join(parts))
     return out
 
 def fix_gff_lines_main(lines, csv_fp, in_fmt, args):
     if in_fmt == "mitos":
         return fix_mitos_lines(lines, args)
-    elif in_fmt == "braker3":
-        return fix_braker3(lines, args), []
+    elif in_fmt == "braker4":
+        return fix_braker4(lines, args), []
     elif in_fmt in ("infernal", "trnascan-se"):
         return fix_gff_lines(lines, csv_fp, in_fmt, args), []
     elif in_fmt == "gb":
@@ -828,7 +846,7 @@ def process_file(fmt, fname, args):
         conv_count = len(converted)
         lines = converted
         dropped = drops2
-    elif fmt_lower in ("braker3", "mitos", "trnascan-se", "gb", "lncrna"):
+    elif fmt_lower in ("braker4", "mitos", "trnascan-se", "gb", "lncrna"):
         lines = orig_lines[:]
     fixed, local_dropped = fix_gff_lines_main(lines, args.csv, fmt_lower, args)
     dropped.extend(local_dropped)
@@ -963,7 +981,7 @@ def main():
         description="GFF combine & fix tool. Processes all input files, writes intermediate _fix.gff files, then merges them into merged_fix.gff."
     )
     parser.add_argument("-I", nargs=2, metavar=("FORMAT","FILE"), action="append", required=True,
-                        help="(FORMAT in {infernal, trnascan-se, braker3, mitos, gb, lncrna})")
+                        help="(FORMAT in {infernal, trnascan-se, braker4, mitos, gb, lncrna})")
     parser.add_argument("--csv", type=str, default="Rfam_15_0.csv",
                         help="CSV for lookup (default=Rfam_15_0.csv).")
     parser.add_argument("--outdir", type=str, required=True,
@@ -986,8 +1004,9 @@ def main():
                     help="Specify source field for GB input. If provided, this value is used in the second column; otherwise, default is '.'.")
     parser.add_argument("--gbf", type=str, default=None,
                     help="Path to GenBank file (.gb/.gbf) to extract strand information. Required when using '-I gb'.")
-    parser.add_argument("--lncrna-source", type=str, default=None,
-                    help="Override source (column 2) for lncRNA GFF3 entries. E.g. 'FEELnc' or 'Gnomon'.")
+    parser.add_argument("--lncrna-source", type=str, default="FEELnc",
+                    help="Source (column 2) to stamp on lncRNA GFF3 entries, replacing whatever the "
+                         "input file had there (e.g. 'AGAT'/'StringTie'). Default: 'FEELnc'.")
     
     args = parser.parse_args()
 
@@ -996,7 +1015,9 @@ def main():
         args = validate_args(args)
     except ValueError as e:
         parser.error(str(e))  # This will print the error message and exit
-    
+
+    os.makedirs(args.outdir, exist_ok=True)
+
     csv_data = load_csv(args.csv)
     merged, all_drops, metrics = process_all(args)
     merged_fname = os.path.join(args.outdir, "merged_fix.gff")
