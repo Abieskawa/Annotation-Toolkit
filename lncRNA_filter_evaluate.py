@@ -243,6 +243,7 @@ def write_summary(rows, out_tsv, n_longread_samples, n_shortread_samples):
     with open(out_tsv, "w", newline="") as out:
         out.write(
             "#summary"
+            "\tcount_kind=coverage_derived_estimate_not_observed_reads"
             f"\ttotal_lncRNA_genes={total}"
             f"\tlongread_samples={n_longread_samples}"
             f"\tshortread_samples={n_shortread_samples}"
@@ -390,7 +391,8 @@ def run_gff2gtf(gff3_path, gtf_path, agat_env, conda_exe):
 
 
 def run_rna_pipeline(script, env, reads_dir, genome_fasta, annotation_gtf,
-                     out_dir, mode, threads, lowthroughput, conda_exe, sample_names=None):
+                     out_dir, mode, threads, lowthroughput, conda_exe, sample_names=None,
+                     read_lengths=None):
     """Run run_rna_analysis.py for one sequencing mode."""
     cmd = [
         conda_exe, "run", "-n", env,
@@ -401,6 +403,7 @@ def run_rna_pipeline(script, env, reads_dir, genome_fasta, annotation_gtf,
         "--out-dir", str(out_dir),
         "--mode", mode,
         "--transcript-counts",
+        "--prepde-read-lengths", str(read_lengths),
         "--threads", str(threads),
     ]
     if lowthroughput:
@@ -412,9 +415,11 @@ def run_rna_pipeline(script, env, reads_dir, genome_fasta, annotation_gtf,
 
 
 def merge_count_matrices(paths, out_path):
-    """Merge count matrix CSVs column-wise on transcript ID."""
+    """Merge prepDE matrices column-wise, preserving their gene/transcript ID header."""
     all_samples = []
     all_data = {}
+    if not paths:
+        raise ValueError('No count matrices supplied')
 
     for path in paths:
         with open_text(path) as fh:
@@ -423,30 +428,42 @@ def merge_count_matrices(paths, out_path):
             fh.seek(0) #skip header line
             reader = csv.reader(fh, delimiter=delimiter)
             header = next(reader)
+            if not all_samples:
+                id_header = header[0]
+            elif header[0] != id_header:
+                raise ValueError('Cannot merge gene and transcript matrices')
             samples = [x.strip().strip('"') for x in header[1:]]
+            if not samples or not all(samples) or len(set(all_samples + samples)) != len(all_samples) + len(samples):
+                raise ValueError(f'Duplicate or missing sample columns in {path}')
             all_samples.extend(samples)
+            seen = set()
             for cols in reader:
                 if not cols:
                     continue
                 tx_id = cols[0].strip().strip('"')
                 if not tx_id:
                     continue
+                if tx_id in seen or len(cols) != len(header):
+                    raise ValueError(f'Duplicate ID or incomplete row in {path}: {tx_id}')
+                seen.add(tx_id)
                 if tx_id not in all_data:
                     all_data[tx_id] = {}
                 for sample, value in zip(samples, cols[1:]):
                     try:
                         all_data[tx_id][sample] = float(value)
+                        if not math.isfinite(all_data[tx_id][sample]) or all_data[tx_id][sample] < 0:
+                            raise ValueError('Counts must be finite and non-negative')
                     except ValueError:
                         sys.exit(f"ERROR: non-numeric value in count matrix {path!r} for "
                                  f"transcript {tx_id!r}, sample {sample!r}: {value!r}")
 
     with open(out_path, "w", newline="") as out:
         writer = csv.writer(out)
-        writer.writerow(["transcript_id"] + all_samples)
+        writer.writerow([id_header] + all_samples)
         for tx_id in sorted(all_data):
             writer.writerow([tx_id] + [all_data[tx_id].get(s, 0.0) for s in all_samples])
 
-    print(f"Merged {len(paths)} count matrices → {len(all_data)} transcripts, "
+    print(f"Merged {len(paths)} count matrices → {len(all_data)} IDs, "
           f"{len(all_samples)} samples: {out_path}", flush=True)
 
 
@@ -795,9 +812,15 @@ def build_parser():
                     help="Output prefix.")
 
     ap.add_argument("--min-longread", type=float, default=1,
-                    help="Minimum transcript count in a long-read (IsoSeq) sample. Default: 1.")
+                    help="Minimum coverage-derived count estimate in an IsoSeq sample, not observed supporting reads. Default: 1.")
     ap.add_argument("--min-shortread", type=float, default=5,
-                    help="Minimum transcript count in a short-read (Illumina) sample. Default: 5.")
+                    help="Minimum coverage-derived count estimate in an Illumina sample. Default: 5.")
+    ap.add_argument('--longread-read-lengths', default=None,
+                    help='Per-sample mean-length TSV, or auto to measure complete input libraries.')
+    ap.add_argument('--shortread-read-lengths', default=None,
+                    help='Per-sample mean-length TSV (sample/mean_read_length or sample/avg_len), or auto.')
+    ap.add_argument('--count-matrices', nargs='+', default=None,
+                    help='Filter using regenerated prepDE matrices without mapping; omit read-directory options.')
 
     ap.add_argument("--genome-fasta", default=None,
                     help="Genome FASTA. Required when --isoseq-reads-dir or --short-reads-dir is used.")
@@ -835,6 +858,11 @@ def build_parser():
 
 def main():
     args = build_parser().parse_args()
+    if args.count_matrices and (args.isoseq_reads_dir or args.short_reads_dir):
+        sys.exit('ERROR: --count-matrices cannot be combined with read directories')
+    if ((args.isoseq_reads_dir and not args.longread_read_lengths) or
+            (args.short_reads_dir and not args.shortread_read_lengths)):
+        sys.exit('ERROR: provide per-sample read lengths or auto for each requested read type')
 
     out_prefix = Path(args.out_prefix)
     out_prefix.parent.mkdir(parents=True, exist_ok=True)
@@ -872,7 +900,7 @@ def main():
 
     # --- RNA analysis ---
     rna_script = str(Path(__file__).parent / "run_rna_analysis.py")
-    count_paths = []
+    count_paths = args.count_matrices or []
 
     if args.isoseq_reads_dir or args.short_reads_dir:
         if not args.rna_analysis_env:
@@ -901,6 +929,7 @@ def main():
             annotation_gtf=combined_gtf, out_dir=isoseq_out,
             mode="isoseq", threads=args.rna_threads, lowthroughput=True,
             conda_exe=args.conda_exe, sample_names=longread_samples,
+            read_lengths=args.longread_read_lengths,
         )
         _mv_gene_matrix(Path(isoseq_out))
         count_paths.append(isoseq_counts)
@@ -917,12 +946,13 @@ def main():
             annotation_gtf=combined_gtf, out_dir=illumina_out,
             mode="short-read-RNA", threads=args.rna_threads, lowthroughput=False,
             conda_exe=args.conda_exe, sample_names=shortread_samples,
+            read_lengths=args.shortread_read_lengths,
         )
         _mv_gene_matrix(Path(illumina_out))
         count_paths.append(illumina_counts)
 
     if not count_paths:
-        sys.exit("ERROR: --isoseq-reads-dir or --short-reads-dir is required")
+        sys.exit("ERROR: provide read directories or --count-matrices")
     if len(count_paths) == 1:
         counts_path = count_paths[0]
     else:
@@ -1036,4 +1066,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main() 
+    main()

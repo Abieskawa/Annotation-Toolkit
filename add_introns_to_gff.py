@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
+"""Shared intron generation for GFF preparation, with the existing tRNA CLI."""
 import sys
 import argparse
+from collections import defaultdict
 
 def parse_attributes(attr_str):
     """Parse semicolon‐separated attributes into a dictionary."""
@@ -12,22 +14,62 @@ def parse_attributes(attr_str):
             attrs[key] = value
     return attrs
 
-def compute_intron_from_exons(exon_lines):
+def add_introns(lines, parent_types, numbered_ids=True):
+    """Append missing exon-gap introns for the specified GFF parent types.
+
+    Shared by tRNAscan postprocessing and lncRNA GFF preparation. Gaps are
+    computed per parent after merging overlapping/adjacent exons. Existing rows
+    are preserved, IDs avoid collisions, and numbering follows the strand.
+    ``numbered_ids=False`` retains the single-intron tRNAscan ID/attribute style.
     """
-    Given a list of exon lines (each with 9 fields), compute the intron coordinates.
-    Exons are sorted by their start (as integers). The intron is defined as the gap 
-    between the end of the first exon and the start of the second exon.
-    """
-    exon_coords = []
-    for line in exon_lines:
-        fields = line.split("\t")
-        start = int(fields[3])
-        end = int(fields[4])
-        exon_coords.append((start, end))
-    exon_coords.sort(key=lambda x: x[0])
-    intron_start = exon_coords[0][1] + 1
-    intron_end = exon_coords[1][0] - 1
-    return str(intron_start), str(intron_end)
+    output = [line.rstrip('\n') for line in lines]
+    parent_types = {kind.lower() for kind in parent_types}
+    parents, used_ids = {}, set()
+    exons, introns = defaultdict(list), defaultdict(set)
+    for line in output:
+        if not line.strip() or line.startswith('#'):
+            continue
+        fields = line.split('\t')
+        if len(fields) != 9:
+            continue
+        attrs = parse_attributes(fields[8])
+        identifier = attrs.get('ID')
+        if identifier:
+            used_ids.add(identifier)
+        kind = fields[2].lower()
+        locus = (fields[0], int(fields[3]), int(fields[4]), fields[6])
+        if kind in parent_types and identifier:
+            parents[identifier] = (locus, fields[1])
+        elif kind in ('exon', 'intron'):
+            for parent in attrs.get('Parent', '').split(','):
+                if parent:
+                    if kind == 'exon':
+                        exons[parent].append(locus)
+                    else:
+                        introns[parent].add(locus)
+    for parent_id, ((seq, start, end, strand), source) in parents.items():
+        merged_exons = []
+        for chrom, a, b, exon_strand in sorted(exons[parent_id], key=lambda x: x[1]):
+            if chrom != seq or exon_strand != strand or not start <= a <= b <= end:
+                raise ValueError(f'Exon incompatible with parent {parent_id}')
+            if merged_exons and a <= merged_exons[-1][1] + 1:
+                merged_exons[-1] = (merged_exons[-1][0], max(b, merged_exons[-1][1]))
+            else:
+                merged_exons.append((a, b))
+        gaps = [(left[1] + 1, right[0] - 1) for left, right in zip(merged_exons, merged_exons[1:])]
+        if strand == '-':
+            gaps.reverse()
+        for number, (a, b) in enumerate(gaps, 1):
+            if (seq, a, b, strand) in introns[parent_id]:
+                continue
+            identifier = f'{parent_id}.intron{number}' if numbered_ids else f'{parent_id}.intron'
+            while identifier in used_ids:
+                number += 1
+                identifier = f'{parent_id}.intron{number}'
+            used_ids.add(identifier)
+            attrs = f'ID={identifier};Parent={parent_id}' + ('' if numbered_ids else ';')
+            output.append('\t'.join([seq, source, 'intron', str(a), str(b), '.', strand, '.', attrs]))
+    return output
 
 def flush_group(group, output):
     """
@@ -44,28 +86,15 @@ def flush_group(group, output):
     if not group:
         return
     gene_line = group['gene']
-    gene_attrs = parse_attributes(gene_line.split("\t")[8])
-    gene_id = gene_attrs.get("ID", "unknown")
     gene_type = group['gene_type'].lower()
     # Output the gene line first.
     output.append(gene_line)
     # For tRNA groups with exactly 2 exons, add an intron line.
     if gene_type == "trna" and len(group['exons']) == 2:
-        intron_start, intron_end = compute_intron_from_exons(group['exons'])
         fields = gene_line.split("\t")
-        intron_attrs = f"ID={gene_id}.intron;Parent={gene_id};"
-        intron_line = "\t".join([
-            fields[0],       # scaffold
-            fields[1],       # source
-            "intron",        # feature type
-            intron_start,    # intron start
-            intron_end,      # intron end
-            ".",             # score
-            fields[6],       # strand
-            ".",             # phase
-            intron_attrs     # attributes
-        ])
-        output.append(intron_line)
+        group_lines = [gene_line] + group['exons']
+        completed = add_introns(group_lines, (fields[2],), numbered_ids=False)
+        output.extend(completed[len(group_lines):])
     # Output exon lines (in their original order)
     for exon in group['exons']:
         output.append(exon)

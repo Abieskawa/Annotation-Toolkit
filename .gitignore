@@ -18,3 +18,9 @@ Fix_Augustus_gtf.pl
 
 #Script from Stingtie
 prepDE.py
+
+# Local workflow state, audit output and Python caches
+/.snakemake/
+/qc_reports/
+__pycache__/
+.pytest_cache/

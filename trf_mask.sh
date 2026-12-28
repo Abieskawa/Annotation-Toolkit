@@ -1,4 +1,6 @@
 #!/bin/bash
+set -euo pipefail
+INPUT="" OUTDIR="" THREADS=""
 #----------------------------------------------------------------------
 # Minimal TRF Masking Pipeline with Automatic Script Detection
 # and a symlink approach for a clean base name.
@@ -12,7 +14,7 @@
 #
 # It expects an input genome file (which may include extensions such as .fa, .fasta, .masked, etc.).
 # The script creates a symlink with a clean base name so that output files are named as:
-#   <BASE_NAME>.split.<N>.fa, <BASE_NAME>.combined.masked, etc.
+#   <BASE_NAME>.split.<N>.fa, <BASE_NAME>.combined.masked.fa, etc.
 #
 # Usage:
 #   ./trf_mask.sh -i <path/to/input> -o <output_dir> [-t <threads>]
@@ -163,6 +165,6 @@ ls ${BASE_NAME}.split.*.fa | \
     parallel ${THREADS:+-j $THREADS} 'bedtools maskfasta -fi {} -bed {}.2.7.7.80.10.50.500.dat.raw.gff.sorted.merged.gff -fo {}.combined.masked -soft &> {}.bedools_mask.log'
 
 echo "Concatenating masked FASTA chunks..."
-cat ${BASE_NAME}.split.*.fa.combined.masked > ${BASE_NAME}.combined.masked
+cat ${BASE_NAME}.split.*.fa.combined.masked > ${BASE_NAME}.combined.masked.fa
 
 echo "Pipeline completed at $(date)"

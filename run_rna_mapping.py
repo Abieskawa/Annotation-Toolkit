@@ -138,6 +138,10 @@ def process_short_read_mode(args):
     unique_sample_names = sorted(unique_samples.keys())
     print("Unique sample basenames found:", unique_sample_names)
 
+    if not unique_sample_names:
+        print(f"Error: No FASTQ files found in the working directory: {args.wd}")
+        sys.exit(1)
+
     def get_read_files_command(file_path):
         # If file is gzipped, add zcat to uncompress on the fly.
         return ["--readFilesCommand", "zcat"] if file_path and file_path.lower().endswith(".gz") else []
@@ -199,7 +203,7 @@ def process_short_read_mode(args):
                     bam_sorted,
                     "-o", bam_flag2
                 ]
-                run_with_conda_env(samtools_cmd, "annotation")
+                run_with_conda_env(samtools_cmd, "assembly_annotation")
             else:
                 star_cmd = [
                     "STAR",

@@ -21,6 +21,7 @@ tblout2gff reference:
 import sys, argparse, csv, logging, re, os, subprocess, tempfile
 from collections import defaultdict
 import pandas as pd
+from add_introns_to_gff import add_introns
 
 # --- Helper: Normalize IDs by stripping content in parentheses ---
 def normalize_id(id_str):
@@ -452,8 +453,8 @@ def fix_gff_lines(lines, csv_fp, in_fmt, args):
                 d['Parent'] = gene_id
                 out.append("\t".join([seq, src, "tRNA", start, end, score, strand, phase, reconst_attrs(d)]))
 
-        # Second pass: process exon lines using the generated ID mappings
-        processed_exons = set()
+        # Second pass: preserve exon and intron children with the same ID mappings.
+        processed_children = set()
         for line in lines:
             if line.startswith("#") or not line.strip():
                 continue
@@ -463,33 +464,30 @@ def fix_gff_lines(lines, csv_fp, in_fmt, args):
             
             seq, src, typ, start, end, score, strand, phase, attr = parts
             
-            if typ.lower() == "exon":
+            if typ.lower() in ("exon", "intron"):
+                child_type = typ.lower()
                 d = parse_attrs(attr)
                 parent_id = d.get("Parent", "").strip()
                 
-                # BUG FIX: The original code incorrectly skipped exons of pseudogenes.
-                # This check has been removed. The logic now correctly processes exons
-                # for both tRNA and pseudogene parents using the id_mappings dictionary.
-
                 if parent_id not in id_mappings:
-                    logging.warning(f"Skipping exon with unknown parent: {parent_id}")
+                    logging.warning(f"Skipping {child_type} with unknown parent: {parent_id}")
                     continue
                 
                 new_parent_id = id_mappings[parent_id]
                 d['Parent'] = new_parent_id
                 
-                # Create a new, unique exon ID
-                exon_num_match = re.search(r'\.exon(\d+)$', d.get('ID', ''))
-                exon_num = exon_num_match.group(1) if exon_num_match else "1"
-                new_exon_id = f"{new_parent_id}.exon{exon_num}"
-                d['ID'] = new_exon_id
+                # The intron helper uses .intron for a single intron.
+                child_num_match = re.search(r'\.' + child_type + r'(\d+)$', d.get('ID', ''))
+                child_num = child_num_match.group(1) if child_num_match else "1"
+                new_child_id = f"{new_parent_id}.{child_type}{child_num}"
+                d['ID'] = new_child_id
 
-                exon_key = (seq, start, end, strand, new_exon_id)
-                if exon_key in processed_exons:
+                child_key = (seq, start, end, strand, new_child_id)
+                if child_key in processed_children:
                     continue
-                processed_exons.add(exon_key)
+                processed_children.add(child_key)
                 
-                out.append("\t".join([seq, src, "exon", start, end, score, strand, phase, reconst_attrs(d)]))
+                out.append("\t".join([seq, src, child_type, start, end, score, strand, phase, reconst_attrs(d)]))
                     
     elif in_fmt == "infernal":
         for line in lines:
@@ -700,6 +698,7 @@ def fix_lncrna(lines, args):
     src = getattr(args, 'lncrna_source', None)
     prefix = f"{args.basename}_" if args.basename else ""
     out = []
+    unstranded_counts = defaultdict(int)
     for line in lines:
         line = line.rstrip('\n')
         if not line.strip() or line.startswith('#'):
@@ -708,6 +707,10 @@ def fix_lncrna(lines, args):
         parts = line.split('\t')
         if len(parts) != 9:
             out.append(line)
+            continue
+        # Exclude lncRNA records whose orientation is unresolved.
+        if parts[6] not in ('+', '-'):
+            unstranded_counts[parts[2]] += 1
             continue
         feat_l = parts[2].lower()
         if src:
@@ -722,17 +725,26 @@ def fix_lncrna(lines, args):
         if feat_l == 'gene' and 'gene_biotype' not in attrs:
             attrs['gene_biotype'] = 'lncRNA'
 
-        # 2) add basename prefix where needed, same as fix_braker4, so the whole
-        # gene/lnc_RNA/exon hierarchy is namespaced consistently with every other
-        # merged source instead of keeping bare MSTRG./agat-* IDs.
-        if prefix:
-            for key in ("ID", "Parent", "gene_id", "transcript_id"):
-                if key in attrs and not attrs[key].startswith(prefix):
-                    attrs[key] = f"{prefix}{attrs[key]}"
+        # AGAT exon IDs are numbered independently in lncRNA and BRAKER inputs.
+        # Namespace lncRNA exon IDs and references; retain gene/transcript IDs.
+        for key in ("ID", "Parent", "gene_id", "transcript_id"):
+            if key in attrs:
+                values = []
+                for value in attrs[key].split(','):
+                    bare = value[len(prefix):] if prefix and value.startswith(prefix) else value
+                    if bare.startswith('agat-exon-'):
+                        value = f"{prefix}lncRNA_{bare}"
+                    elif prefix and not value.startswith(prefix):
+                        value = f"{prefix}{value}"
+                    values.append(value)
+                attrs[key] = ','.join(values)
 
         parts[8] = reconst_attrs(attrs) if attrs else "."
         out.append('\t'.join(parts))
-    return out
+
+    if unstranded_counts:
+        logging.info("Removed unstranded lncRNA records: %s", dict(unstranded_counts))
+    return add_introns(out, ('lnc_rna', 'lncrna', 'transcript', 'ncrna', 'mrna'))
 
 def fix_gff_lines_main(lines, csv_fp, in_fmt, args):
     if in_fmt == "mitos":
@@ -825,7 +837,15 @@ def sort_merge_gff_lines(lines):
     )
     df = df.sort_values(by=['scaffold_key','start','hierarchy'])
     df = df.drop(columns=['scaffold_key','hierarchy'])
-    merged = ["\t".join(map(str, row)) for row in df.values]
+    # Preserve the order of first appearance, keeping multipart features
+    # consecutive for gff3_QC. Include parent/locus fields to avoid grouping
+    # unrelated features that happen to share an ID.
+    groups = {}
+    for row in df.values:
+        attrs = parse_attrs(row[-1])
+        key = (row[0], row[2], row[6], attrs['ID'], attrs.get('Parent', '')) if attrs.get('ID') else len(groups)
+        groups.setdefault(key, []).append("\t".join(map(str, row)))
+    merged = [line for group in groups.values() for line in group]
     unique_hdr = []
     for h in headers:
         if h not in unique_hdr:

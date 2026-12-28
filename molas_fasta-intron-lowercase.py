@@ -33,7 +33,9 @@ def extract_bed_from_gff(gff_file, features, bed_files, adjust_start=True, verbo
     Build a hierarchy of gene/transcript/exon/intron from the GFF file and output BED entries
     for the specified features in one pass.
     
-    Features can include: "gene", "intron", "transcript".
+    Features can include: "gene", "intron", "utr", "transcript".
+    Introns and UTRs come from explicit GFF features; generate missing intron
+    records upstream during GFF preparation.
     
     For transcript-level BED, the transcript boundaries are taken directly from the transcript record,
     without merging exon intervals.
@@ -47,7 +49,7 @@ def extract_bed_from_gff(gff_file, features, bed_files, adjust_start=True, verbo
                        #   "transcript": (chrom, start, end, strand, attr),
                        #   "parent_gene": gene id,
                        #   "exons": list of (start, end),
-                       #   "introns": list of (start, end)
+                       #   "introns", "utrs": lists of (start, end)
     warned_genes = set()  # Track genes for which a warning has already been printed
 
     with open(gff_file) as fin:
@@ -79,30 +81,28 @@ def extract_bed_from_gff(gff_file, features, bed_files, adjust_start=True, verbo
                 gene_id = attributes.get("ID") or attributes.get("gene_id")
                 if gene_id:
                     genes[gene_id] = (chrom, start, end, strand, attr)
-            # Exon-level records (including CDS, UTR, start_codon, stop_codon).
-            elif ftype_low in ["exon", "cds", "utr", "start_codon", "stop_codon"]:
-                parent = attributes.get("Parent")
-                if parent:
-                    if parent in transcripts:
-                        transcripts[parent]["exons"].append((start, end))
-                    elif parent in genes:
+            # Child features never become independent transcript records.
+            elif ftype_low in ["exon", "cds", "intron", "utr", "five_prime_utr", "three_prime_utr", "start_codon", "stop_codon"]:
+                for parent in attributes.get("Parent", "").split(","):
+                    if not parent:
+                        continue
+                    if parent in genes:
                         if parent not in warned_genes:
                             print(f"WARNING: Exon-level record directly attached to gene {parent} encountered. Ignoring.", file=sys.stderr)
                             warned_genes.add(parent)
-                    else:
-                        transcripts.setdefault(parent, {"transcript": None, "exons": [], "introns": []})
-                        transcripts[parent]["exons"].append((start, end))
-            # Intron-level records.
-            elif ftype_low == "intron":
-                parent = attributes.get("Parent")
-                if parent:
-                    transcripts.setdefault(parent, {"transcript": None, "exons": [], "introns": []})
-                    transcripts[parent]["introns"].append((start, end))
+                        continue
+                    child = transcripts.setdefault(parent, {"transcript": None, "exons": [], "introns": [], "utrs": []})
+                    if ftype_low == "exon":
+                        child["exons"].append((start, end))
+                    elif ftype_low == "intron":
+                        child["introns"].append((start, end))
+                    elif ftype_low in ("utr", "five_prime_utr", "three_prime_utr"):
+                        child["utrs"].append((start, end))
             # Transcript-level records.
             elif ("Parent" in attributes or "gene_id" in attributes) and attributes.get("ID"):
                 transcript_id = attributes.get("ID")
                 parent_gene = attributes.get("Parent") or attributes.get("gene_id")
-                transcripts.setdefault(transcript_id, {"transcript": None, "exons": [], "introns": []})
+                transcripts.setdefault(transcript_id, {"transcript": None, "exons": [], "introns": [], "utrs": []})
                 transcripts[transcript_id]["transcript"] = (chrom, start, end, strand, attr)
                 transcripts[transcript_id]["parent_gene"] = parent_gene
 
@@ -138,11 +138,11 @@ def extract_bed_from_gff(gff_file, features, bed_files, adjust_start=True, verbo
                     bed_start = tstart - 1 if adjust_start else tstart
                     line_out = f"{chrom}\t{bed_start}\t{tend}\t{transcript_id}\t.\t{strand}"
                     fout.write(line_out + "\n")
-            elif feat_lower == "intron":
+            elif feat_lower in ("intron", "utr"):
                 for transcript_id, t in valid_transcripts.items():
-                    if t.get("introns") and len(t["introns"]) > 0:
-                        sorted_introns = sorted(t["introns"], key=lambda x: x[0])
-                        for i, (istart, iend) in enumerate(sorted_introns):
+                    intervals = t["introns"] if feat_lower == "intron" else t["utrs"]
+                    if intervals:
+                        for i, (istart, iend) in enumerate(sorted(set(intervals))):
                             if t["transcript"]:
                                 chrom = t["transcript"][0]
                                 strand = t["transcript"][3]
@@ -150,7 +150,7 @@ def extract_bed_from_gff(gff_file, features, bed_files, adjust_start=True, verbo
                                 parent_gene = t.get("parent_gene")
                                 chrom, _, _, strand, _ = genes[parent_gene]
                             bed_start = istart - 1 if adjust_start else istart
-                            line_out = f"{chrom}\t{bed_start}\t{iend}\t{transcript_id}_intron{i+1}\t.\t{strand}"
+                            line_out = f"{chrom}\t{bed_start}\t{iend}\t{transcript_id}_{feat_lower}{i+1}\t.\t{strand}"
                             fout.write(line_out + "\n")
             elif feat_lower == "gene":
                 for gene_id, gene_data in genes.items():
@@ -327,6 +327,8 @@ def main():
     # Define output file names.
     output_intron_lowercase_genome = f"{file_prefix}_genome_intron-lower.fa"
     intron_bed = f"{file_prefix}_{annotator}_intron.bed"
+    utr_bed = f"{file_prefix}_{annotator}_utr.bed"
+    mask_bed = f"{file_prefix}_{annotator}_intron_utr.bed"
     gene_bed = f"{file_prefix}_{annotator}_gene.bed"
     trans_bed = f"{file_prefix}_{annotator}_trans.bed"
     gene_fa = f"{file_prefix}_{annotator}_gene.fa"
@@ -344,23 +346,30 @@ def main():
     # For BED extractions, we work with the original GFF.
     # -----------------------------------------------------
 
-    # Generate BED files for intron, gene, and transcript in one pass.
+    # Generate BED files without changing complete genomic transcript boundaries.
     bed_files = {
         "intron": intron_bed,
+        "utr": utr_bed,
         "gene": gene_bed,
         "transcript": trans_bed
     }
-    features = ["intron", "gene", "transcript"]
+    features = ["intron", "utr", "gene", "transcript"]
     extract_bed_from_gff(input_gff, features, bed_files, adjust_start=True, verbose=verbose)
     print(f"Intron BED file written: {intron_bed}")
+    print(f"UTR BED file written: {utr_bed}")
     print(f"Gene BED file written: {gene_bed}")
     print(f"Transcript BED file written: {trans_bed}")
 
-    # Use bedtools maskfasta to soft-mask the genome using the intron BED file.
+    # Lowercase introns and annotated UTRs on the shared reference in one pass.
+    # Keep the existing output reference filename for downstream compatibility.
+    with open(mask_bed, "w") as out:
+        for bed in (intron_bed, utr_bed):
+            with open(bed) as source:
+                shutil.copyfileobj(source, out)
     cmd_mask = [
         "bedtools", "maskfasta", "-soft",
         "-fi", input_genome,
-        "-bed", intron_bed,
+        "-bed", mask_bed,
         "-fo", output_intron_lowercase_genome
     ]
     run_command(cmd_mask)
@@ -457,7 +466,7 @@ def main():
         print("No peptide FASTA input provided; skipping peptide processing.")
 
     # Clean up temporary BED files and the temporary GTF file.
-    for f in [intron_bed, gene_bed, trans_bed, cds_fa_temp]:
+    for f in [intron_bed, utr_bed, mask_bed, gene_bed, trans_bed, cds_fa_temp]:
         if os.path.exists(f):
             os.remove(f)
     # Clean up processed peptide files individually.

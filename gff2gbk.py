@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 """
-RefSeq-style GFF + FASTA to GenBank converter
-Produces publication-quality GenBank files following RefSeq standards
-Usage: python refseq_gff2gbk.py fasta_file gff_file output_file organism [division]
+Mitochondrial FASTA + GFF/GenBank to GenBank converter.
+GFF inputs use RefSeq-style names; GenBank inputs preserve existing annotations.
+An optional five-column feature table supports NCBI organelle submissions.
+Run python gff2gbk.py --help for input notes and a Japanese-eel example.
 """
 
 import sys
 import os
+import argparse
+from copy import deepcopy
 from datetime import datetime
 from Bio import SeqIO
 from Bio.SeqRecord import SeqRecord
-from Bio.SeqFeature import SeqFeature, FeatureLocation
+from Bio.SeqFeature import SeqFeature, FeatureLocation, ExactPosition
 
 # Standard mitochondrial gene mappings following RefSeq conventions
 MITO_GENE_MAP = {
@@ -112,6 +115,31 @@ def parse_gene_info(feature_type, qualifiers):
 
 def create_refseq_features(gff_file, seq_record):
     """Create RefSeq-style features from GFF"""
+
+    if os.path.splitext(gff_file)[1].lower() in ('.gb', '.gbk', '.gbf', '.genbank'):
+        annotation = SeqIO.read(gff_file, 'genbank')
+        if annotation.id != seq_record.id or str(annotation.seq).upper() != str(seq_record.seq).upper():
+            raise ValueError('GenBank sequence ID and sequence must match the input FASTA')
+        features = deepcopy(annotation.features)
+        for feature in features:
+            # MitoZ can describe an incomplete TAA stop in a note without
+            # providing the corresponding transl_except qualifier.
+            note = ' '.join(feature.qualifiers.get('note', []))
+            if feature.type != 'CDS' or 'TAA stop codon is completed' not in note:
+                continue
+            offset = int(feature.qualifiers.get('codon_start', ['1'])[0]) - 1
+            coding = feature.extract(seq_record.seq)[offset:]
+            remainder = len(coding) % 3
+            if remainder and not feature.qualifiers.get('transl_except'):
+                if str(coding[-remainder:]).upper() not in ('T', 'TA'):
+                    raise ValueError('Incomplete-stop note does not match the CDS sequence')
+                positions = list(feature.location)[-remainder:]
+                start, end = min(positions) + 1, max(positions) + 1
+                location = str(start) if start == end else f'{start}..{end}'
+                if feature.location.strand == -1:
+                    location = f'complement({location})'
+                feature.qualifiers['transl_except'] = [f'(pos:{location},aa:TERM)']
+        return features
     
     features = []
     
@@ -218,7 +246,34 @@ def create_refseq_features(gff_file, seq_record):
     
     return features
 
-def create_refseq_genbank(fasta_file, gff_file, output_file, organism, division="VRT"):
+def write_feature_table(record, output_file):
+    """Write organelle annotations without accession IDs assigned by NCBI."""
+    qualifiers = ('gene', 'product', 'codon_start', 'transl_table',
+                  'transl_except', 'note', 'exception', 'pseudo')
+    os.makedirs(os.path.dirname(output_file) or '.', exist_ok=True)
+    with open(output_file, 'w') as handle:
+        handle.write(f'>Feature {record.id}\n')
+        for feature in record.features:
+            if feature.type == 'source':
+                continue  # Source metadata is entered separately in SP-GenBank.
+            for index, part in enumerate(feature.location.parts):
+                if (not isinstance(part.start, ExactPosition) or
+                        not isinstance(part.end, ExactPosition) or part.ref or
+                        part.strand not in (-1, 1)):
+                    raise ValueError('Feature table export requires exact, local, stranded locations')
+                start, end = int(part.start) + 1, int(part.end)
+                if part.strand == -1:
+                    start, end = end, start
+                key = feature.type if index == 0 else ''
+                handle.write(f'{start}\t{end}\t{key}\n')
+            for key in qualifiers:
+                values = feature.qualifiers.get(key, [])
+                for value in values if isinstance(values, list) else [values]:
+                    value = ' '.join(str(value).split())
+                    handle.write(f'\t\t\t{key}\t{value}\n')
+
+
+def create_refseq_genbank(fasta_file, gff_file, output_file, organism, division="VRT", feature_table=None):
     """Create RefSeq-style GenBank file"""
     
     # Load sequence
@@ -247,6 +302,9 @@ def create_refseq_genbank(fasta_file, gff_file, output_file, organism, division=
     
     # Create features
     features = create_refseq_features(gff_file, seq_record)
+    for feature in features:
+        if feature.type == 'source':
+            feature.qualifiers['organism'] = [organism]
     print(f"Created {len(features)} features")
     
     # Detect genome type
@@ -314,9 +372,12 @@ def create_refseq_genbank(fasta_file, gff_file, output_file, organism, division=
     
     # Write GenBank file
     try:
-        os.makedirs(os.path.dirname(output_file), exist_ok=True)
+        os.makedirs(os.path.dirname(output_file) or '.', exist_ok=True)
         with open(output_file, 'w') as handle:
             SeqIO.write(gb_record, handle, 'genbank')
+        if feature_table:
+            write_feature_table(gb_record, feature_table)
+            print(f'NCBI feature table created: {feature_table}')
         
         print(f"\nRefSeq-style GenBank file created: {output_file}")
         print(f"Features: {len(gb_record.features)}")
@@ -338,23 +399,47 @@ def create_refseq_genbank(fasta_file, gff_file, output_file, organism, division=
         sys.exit(1)
 
 def main():
-    if len(sys.argv) < 4:
-        print("Usage: python refseq_gff2gbk.py <fasta> <gff> <output> <organism> [division]")
-        print("\nDivision codes:")
-        print("  VRT = Vertebrate (default for mitochondria)")
-        print("  INV = Invertebrate")
-        print("  PLN = Plant") 
-        print("  BCT = Bacterial")
-        print("  UNC = Unclassified")
-        print("\nExample:")
-        print("  python refseq_gff2gbk.py seq.fa anno.gff result.gb 'Trichiurus japonicus' VRT")
-        sys.exit(1)
-    
-    fasta_file = sys.argv[1]
-    gff_file = sys.argv[2]
-    output_file = sys.argv[3]
-    organism = sys.argv[4]
-    division = sys.argv[5] if len(sys.argv) > 5 else "VRT"
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=r"""
+Japanese-eel example (run from /home/abieskawa/output/japanese_eel):
+  conda run -n assembly_annotation python /home/abieskawa/output/Annotation-Toolkit/gff2gbk.py \
+    06_mitoz_adjusted/JPeel5_2_mito_adjusted.fa \
+    06_mitoz_adjusted/mitoz.JPeel5_2_mito_adjusted.fa.result/mitoz_JPeel5_2_mito_adjusted.fa_mitoscaf.fa.gbf \
+    06_mitoz_adjusted/JPeel6_5_mito.gbk \
+    "Anguilla japonica" VRT --feature-table 06_mitoz_adjusted/JPeel6_5_mito.tbl
+
+Input and output notes:
+  - Use the mitochondrial-only FASTA. Its ID must match the first GFF column
+    (MT in this case). Multiple FASTA records prompt for a sequence choice.
+  - Prefer the original MitoZ GenBank (.gb/.gbk/.gbf) annotation: it preserves
+    strands, products, translations, and incomplete-stop notes. The sequence
+    and ID must match the FASTA. No temporary corrected GFF is needed.
+  - The mitochondrial FASTA still uses JPeel5_2 because its sequence was
+    retained when the nuclear assembly changed.
+  - Check feature coordinates, strands, and gene names before conversion.
+    This script formats existing annotations; it does not repair or rotate them.
+  - CDS/tRNA/rRNA rows need recognizable gene or Name attributes, e.g. ND1,
+    COX1, trnP(ugg), RRN12. Generic CDS-1/tRNA-1 labels are not resolved through
+    Parent attributes.
+  - GFF-derived CDS records use genetic code 2 and codon_start 1. GenBank
+    input preserves those qualifiers. Division changes metadata only.
+  - Existing output files are overwritten; preserve the original MitoZ input.
+  - For an organelle-only NCBI submission, upload the FASTA and the optional
+    five-column .tbl in SP-GenBank, and supply source metadata there.
+    The .gbk is for review; successful conversion is not NCBI validation.
+  - Division codes: VRT (vertebrate), INV (invertebrate), PLN (plant),
+    BCT (bacterial), UNC (unclassified).
+""")
+    parser.add_argument('fasta', help='Mitochondrial FASTA')
+    parser.add_argument('annotation', help='GFF or original annotated GenBank file')
+    parser.add_argument('output', help='Output GenBank file (.gbk)')
+    parser.add_argument('organism', help='Quoted organism name')
+    parser.add_argument('division', nargs='?', default='VRT')
+    parser.add_argument('--feature-table', help='Optional NCBI five-column .tbl output')
+    args = parser.parse_args()
+    fasta_file, gff_file = args.fasta, args.annotation
+    output_file, organism, division = args.output, args.organism, args.division
     
     # Check files exist
     for f in [fasta_file, gff_file]:
@@ -366,7 +451,7 @@ def main():
     print(f"Division: {division}")
     print("-" * 50)
     
-    create_refseq_genbank(fasta_file, gff_file, output_file, organism, division)
+    create_refseq_genbank(fasta_file, gff_file, output_file, organism, division, args.feature_table)
 
 if __name__ == "__main__":
     main()

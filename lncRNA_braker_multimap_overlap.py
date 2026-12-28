@@ -97,7 +97,7 @@ def run_star_multimap_filtered(sample, r1, r2, genome_dir, out_dir, threads, con
     shell_pipeline = "set -o pipefail; " + " | ".join(
         " ".join(shlex.quote(x) for x in part) for part in (star_cmd, samtools_cmd)
     )
-    cmd = [conda_exe, "run", "-n", star_env, "bash", "-c", shell_pipeline]
+    cmd = [conda_exe, "run", "--no-capture-output", "-n", star_env, "bash", "-c", shell_pipeline]
 
     print(f"Running STAR (multi-map) | samtools NH>1 filter for {sample}:", flush=True)
     print("  " + " ".join(shlex.quote(x) for x in cmd), flush=True)
@@ -108,14 +108,16 @@ def run_star_multimap_filtered(sample, r1, r2, genome_dir, out_dir, threads, con
 
 def bam_to_bed(bam_path, out_bed, conda_exe, env):
     """bedtools bamtobed -split: one BED line per exonic block per alignment."""
-    cmd = [conda_exe, "run", "-n", env, "bedtools", "bamtobed", "-split", "-i", str(bam_path)]
+    # Stream directly to the file: conda's captured-output reprint can truncate
+    # a multi-GB write when the caller sets PYTHONUNBUFFERED=1.
+    cmd = [conda_exe, "run", "--no-capture-output", "-n", env, "bedtools", "bamtobed", "-split", "-i", str(bam_path)]
     print("Running bedtools bamtobed:", " ".join(cmd), flush=True)
     with open(out_bed, "w") as out:
         subprocess.run(cmd, stdout=out, check=True)
 
 
 def bedtools_intersect_wo(a_bed, b_bed, out_tsv, conda_exe, env):
-    cmd = [conda_exe, "run", "-n", env, "bedtools", "intersect", "-a", str(a_bed), "-b", str(b_bed), "-wo"]
+    cmd = [conda_exe, "run", "--no-capture-output", "-n", env, "bedtools", "intersect", "-a", str(a_bed), "-b", str(b_bed), "-wo"]
     print("Running bedtools intersect:", " ".join(cmd), flush=True)
     with open(out_tsv, "w") as out:
         subprocess.run(cmd, stdout=out, check=True)
@@ -123,7 +125,7 @@ def bedtools_intersect_wo(a_bed, b_bed, out_tsv, conda_exe, env):
 
 def count_distinct_qnames(bam_path, conda_exe, env):
     """Distinct read names in a BAM (dedupes paired mates sharing one QNAME)."""
-    cmd = [conda_exe, "run", "-n", env, "samtools", "view", str(bam_path)]
+    cmd = [conda_exe, "run", "--no-capture-output", "-n", env, "samtools", "view", str(bam_path)]
     print("Counting distinct multi-mapped read names:", " ".join(cmd), flush=True)
     qnames = set()
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True)
@@ -157,23 +159,33 @@ def load_read_gene_hits(intersect_tsv):
     """{read_name: {gene_id, ...}} from a (read BED6) x (gene BED6) -wo intersect."""
     hits = defaultdict(set)
     with open(intersect_tsv) as fh:
-        for line in fh:
+        for number, line in enumerate(fh, 1):
             fields = line.rstrip("\n").split("\t")
             if len(fields) < 13:
-                continue
-            hits[fields[3]].add(fields[9])
+                raise ValueError(f"Malformed bedtools intersection: {intersect_tsv}:{number}")
+            # bamtobed appends /1 and /2 for paired mates. The denominator uses
+            # the original BAM QNAME, counting both mates as one fragment.
+            name = fields[3][:-2] if fields[3].endswith(("/1", "/2")) else fields[3]
+            hits[name].add(fields[9])
     return hits
 
 
 def process_sample(sample, r1, r2, genome_dir, lnc_bed, braker_bed, overlap_pairs,
-                    out_dir, threads, conda_exe, rna_env, bedtools_env):
+                    out_dir, threads, conda_exe, rna_env, bedtools_env, reuse_bam=False):
     sample_dir = Path(out_dir) / sample
     sample_dir.mkdir(parents=True, exist_ok=True)
 
-    bam_path = run_star_multimap_filtered(
-        sample=sample, r1=r1, r2=r2, genome_dir=genome_dir,
-        out_dir=sample_dir, threads=threads, conda_exe=conda_exe, star_env=rna_env,
-    )
+    if reuse_bam:
+        bam_path = str(sample_dir / f"{sample}.multimapped.bam")
+        require_file(bam_path, "explicitly selected existing multimap BAM")
+        subprocess.run([conda_exe, "run", "--no-capture-output", "-n", rna_env,
+                        "samtools", "quickcheck", "-v", bam_path], check=True)
+        print(f"[{sample}] Reusing explicitly selected multimap BAM: {bam_path}", flush=True)
+    else:
+        bam_path = run_star_multimap_filtered(
+            sample=sample, r1=r1, r2=r2, genome_dir=genome_dir,
+            out_dir=sample_dir, threads=threads, conda_exe=conda_exe, star_env=rna_env,
+        )
 
     bed_path = str(sample_dir / f"{sample}.multimapped.bed")
     bam_to_bed(bam_path, bed_path, conda_exe, bedtools_env)
@@ -201,6 +213,8 @@ def process_sample(sample, r1, r2, genome_dir, lnc_bed, braker_bed, overlap_pair
                     explained_reads.add(read_name)
 
     total_multimapped = count_distinct_qnames(bam_path, conda_exe, rna_env)
+    if not explained_reads <= total_multimapped:
+        raise ValueError(f"[{sample}] Explained read names do not match BAM QNAMEs")
 
     return {
         "sample": sample,
@@ -266,6 +280,10 @@ def build_parser():
     ap.add_argument("--bedtools-env", required=True, help="Conda env with bedtools + samtools.")
     ap.add_argument("--conda-exe", default="conda")
     ap.add_argument("--threads", type=int, default=16)
+    ap.add_argument("--reuse-multimap-bam", action="append", default=[], metavar="SAMPLE",
+                    help="Reuse this sample's existing multimap BAM, after samtools quickcheck. "
+                         "Specify only BAMs already verified to use the same reads and STAR index; "
+                         "quickcheck tests integrity, not input provenance. Repeat for multiple samples.")
 
     return ap
 
@@ -314,6 +332,10 @@ def main():
     sample_pairs = [(s, r1, r2) for s, r1, r2 in all_pairs if s in shortread_samples]
     if not sample_pairs:
         sys.exit("ERROR: no short-read FASTQ pairs found for 'shortread' samples in --samples")
+    reuse_samples = set(args.reuse_multimap_bam)
+    missing = reuse_samples - {s for s, _, _ in sample_pairs}
+    if missing:
+        sys.exit("ERROR: requested BAM reuse for unselected samples: " + ",".join(sorted(missing)))
 
     sample_results = []
     for sample, r1, r2 in sample_pairs:
@@ -327,6 +349,7 @@ def main():
             conda_exe=args.conda_exe,
             rna_env=args.rna_analysis_env,
             bedtools_env=args.bedtools_env,
+            reuse_bam=sample in reuse_samples,
         )
         sample_results.append(result)
         print(f"[{sample}] total multi-mapped reads: {result['total_multimapped_reads']}, "

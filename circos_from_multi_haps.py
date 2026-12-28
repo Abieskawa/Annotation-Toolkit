@@ -259,11 +259,32 @@ def short_label(seqid: str) -> str:
     lab = canonical_pair_key(seqid)
     return lab.replace("chr_", "chr").replace("chr-", "chr")
 
-def read_ids(path: Optional[str]) -> Optional[List[str]]:
-    if not path: return None
-    with open(path) as f:
-        vals=[ln.strip() for ln in f if ln.strip()]
-    return vals
+def expand_seqid_range(spec: str) -> Optional[List[str]]:
+    """Expand an inline sequence range such as chr1-19 or chr01-19."""
+    m = re.fullmatch(r"(.*?)(\d+)-(\d+)", spec)
+    if not m:
+        return None
+
+    prefix, first_s, last_s = m.groups()
+    first, last = int(first_s), int(last_s)
+    step = 1 if last >= first else -1
+    # Preserve zero padding when either endpoint uses it (chr01-19 -> chr01..chr19).
+    width = max(len(first_s), len(last_s)) if first_s.startswith("0") or last_s.startswith("0") else 0
+    return [f"{prefix}{n:0{width}d}" if width else f"{prefix}{n}"
+            for n in range(first, last + step, step)]
+
+def read_ids(path_or_range: Optional[str]) -> Optional[List[str]]:
+    """Read one ID per line from a file, or expand an inline numeric range."""
+    if not path_or_range:
+        return None
+    try:
+        with open(path_or_range) as f:
+            return [ln.strip() for ln in f if ln.strip()]
+    except FileNotFoundError:
+        vals = expand_seqid_range(path_or_range)
+        if vals is not None:
+            return vals
+        raise
 
 # =============================================================
 # Class: DualGenomeCircos (no nested defs)
@@ -612,9 +633,9 @@ def main():
     ap.add_argument("--exclude_biotype", help="Exclude features with gene_biotype==this value")
 
     # SeqID filters
-    ap.add_argument("--seqids", help="Apply this ID list to BOTH haplotypes unless overridden below")
-    ap.add_argument("--A_seqids", help="Optional list (one per line) to subset/reorder A")
-    ap.add_argument("--B_seqids", help="Optional list (one per line) to subset/reorder B")
+    ap.add_argument("--seqids", help="ID-list file or inline range (e.g. chr1-19) for BOTH haplotypes unless overridden below")
+    ap.add_argument("--A_seqids", help="ID-list file or inline range (e.g. chr1-19) to subset/reorder A")
+    ap.add_argument("--B_seqids", help="ID-list file or inline range (e.g. chr1-19) to subset/reorder B")
 
     # RBH links (dual-genome mode only)
     ap.add_argument("--rbh_tsv", help="MMseqs2 RBH table (first two columns query,target); required if --B_fasta is given")

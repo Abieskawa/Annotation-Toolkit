@@ -20,13 +20,13 @@ for (pkg in required_pkgs) {
   }
 }
 
-suppressPackageStartupMessages({
+suppressWarnings(suppressPackageStartupMessages({
   library(ggplot2)        # for saving the plot and ggplot2 functions
   library(ggpolypath)     # needed by venn for ggplot2-based plotting
   library(XVector)        # for handling FASTA files
   library(Biostrings)     # for reading AAStringSet from FASTA
   library(venn)           # for generating Venn diagrams
-})
+}))
 
 args <- commandArgs(trailingOnly = TRUE)
 
@@ -299,25 +299,46 @@ for (tool in setdiff(names(input_list), "all")) {
   gene_sets[[tool]] <- trimmed_genes
 }
 
-# Debug output: show the sizes of each gene set
-cat("Gene set sizes:\n")
-print(sapply(gene_sets, length))
-
 # ------- Plotting using the venn package -------
+# Keep the previous venn() plotting implementation, but support six classes.
+# For the standard command, -a is named "all" and the five -i inputs are
+# FANTASIA, GO, IPR, diamond, and KAAS.
+set_fill_colors_by_name <- c(
+  all = "#b90489",
+  FANTASIA = "#04c6f7f1",
+  GO = "#00a651",
+  IPR = "#ffcc00",
+  diamond = "#ff8400",
+  KAAS = "#7b2cbf"
+)
+fallback_fill_colors <- unname(set_fill_colors_by_name)
+six_set_plot_order <- names(set_fill_colors_by_name)
+
+# Use the expected order for the common six-class plot. This affects only the
+# drawing/color order; the gene-set contents and intersections are unchanged.
+if (length(gene_sets) == 6 && all(six_set_plot_order %in% names(gene_sets))) {
+  gene_sets <- gene_sets[six_set_plot_order]
+}
+
+set_fill_colors <- set_fill_colors_by_name[names(gene_sets)]
+missing_color <- is.na(set_fill_colors)
+if (any(missing_color)) {
+  set_fill_colors[missing_color] <- rep(fallback_fill_colors, length.out = sum(missing_color))
+}
+set_fill_colors <- unname(set_fill_colors)
+set_border_colors <- rep("black", length(gene_sets))
+set_border_colors[names(gene_sets) == "all"] <- "red"
+
 # Now, generate the Venn diagram.
 # Use ilabels = "counts" so that it displays intersection counts (instead of default concatenated labels).
 p <- venn(gene_sets,
           ilabels = "counts",     # show computed counts for each intersection
-          zcolor = c("#b90489", "#04c6f7f1", "#00a651", "#ffcc00", "#ff8400"),
-          col = c("red", "black", "black", "black", "black"),
+          zcolor = set_fill_colors,
+          col = set_border_colors,
           lty = 1,
           ilcs = 1, sncs = 1,                # line type for borders
           ggplot = TRUE)          # produce the plot as a ggplot object
 
-# Debug output: inspect the computed intersections in the returned object
-cat("Computed intersections:\n")
-print(attr(p, "intersections"))
-
 # Save the plot using ggsave (p is a ggplot object)
-ggsave(filename = outputfile, plot = p)
+suppressMessages(ggsave(filename = outputfile, plot = p))
 cat("Plot saved to", outputfile, "\n")

@@ -13,6 +13,8 @@ Outputs (you may request any combination):
 Each output mode writes into its own directory under --out-dir; per-sample count matrices are placed at --out-dir.
 """
 import argparse, subprocess, glob, os, sys, math, re, resource
+import csv, gzip, shlex, tempfile
+from lncRNA_filter_evaluate import merge_count_matrices
 
 # ---------- helpers ----------
 
@@ -29,7 +31,7 @@ def compute_genomeSAindex_nbases(fasta):
 def run(cmd, *, cwd=None, use_shell=False, **kw):
     if use_shell:
         print(cmd, flush=True)
-        subprocess.run(cmd, shell=True, check=True, cwd=cwd,
+        subprocess.run('set -eo pipefail; ' + cmd, shell=True, check=True, cwd=cwd,
                        executable='/bin/bash', **kw)
     else:
         print(' '.join(cmd), flush=True)
@@ -39,6 +41,89 @@ def run(cmd, *, cwd=None, use_shell=False, **kw):
 def run_version(cmd):
     print('#', ' '.join(cmd), flush=True)
     subprocess.run(cmd, check=False)
+
+
+def read_length_table(path):
+    """Accept sample/mean_read_length TSV or the whole-library seqkit summary."""
+    lengths = {}
+    with open(path) as fh:
+        reader = csv.DictReader(fh, delimiter='\t')
+        for row in reader:
+            sample = row['sample']
+            mean = float(row.get('mean_read_length') or row.get('avg_len', 'nan'))
+            if sample in lengths or not math.isfinite(mean) or mean < 1:
+                raise ValueError(f'Invalid or duplicate read length for {sample} in {path}')
+            if 'pair_check' in row and row['pair_check'] != 'OK':
+                raise ValueError(f'Unverified read pairing for {sample} in {path}')
+            lengths[sample] = mean
+    return lengths
+
+
+def mean_read_length(paths):
+    """Measure every input record; never use a prefix sample of the library."""
+    reads = bases = 0
+    for path in paths:
+        opener = gzip.open if path.endswith('.gz') else open
+        with opener(path, 'rt') as fh:
+            first = fh.readline()
+            if first.startswith('>'):
+                reads += 1
+                for line in fh:
+                    if line.startswith('>'):
+                        reads += 1
+                    else:
+                        bases += len(line.strip())
+            elif first.startswith('@'):
+                while first:
+                    sequence, plus, quality = fh.readline().strip(), fh.readline(), fh.readline().strip()
+                    if not first.startswith('@') or not plus.startswith('+') or len(sequence) != len(quality) or not sequence:
+                        raise ValueError(f'Malformed four-line FASTQ record in {path}')
+                    reads += 1
+                    bases += len(sequence)
+                    first = fh.readline()
+            else:
+                raise ValueError(f'Empty or unrecognized FASTA/FASTQ: {path}')
+    if not reads or bases < reads:
+        raise ValueError('Cannot measure read length from empty reads')
+    return bases / reads
+
+
+def run_prepde(samples, stringtie_dir, lengths, mode_dirs, out_dir):
+    """Run unchanged prepDE separately per length, then merge its count estimates."""
+    prepde = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'prepDE.py')
+    matrices = {'gene_counts': [], 'transcript_counts': []}
+    guide = None
+    with tempfile.TemporaryDirectory(prefix='prepDE_', dir=out_dir) as temp:
+        with open(os.path.join(temp, 'read_lengths.tsv'), 'w') as provenance:
+            provenance.write('sample\tmean_read_length\tprepDE_length\tgtf\n')
+            for i, sample in enumerate(samples):
+                gtf = os.path.abspath(os.path.join(stringtie_dir, sample, 'stringtie.gtf'))
+                with open(gtf) as fh:
+                    command = shlex.split(fh.readline().lstrip('# '))
+                if '-e' not in command or '-G' not in command:
+                    raise ValueError(f'StringTie GTF must have been generated with -e -G: {gtf}')
+                current_guide = command[command.index('-G') + 1]
+                if guide is not None and guide != current_guide:
+                    raise ValueError('Cannot combine StringTie GTFs generated with different -G guides')
+                guide = current_guide
+                length = int(math.floor(lengths[sample] + 0.5))
+                provenance.write(f'{sample}\t{lengths[sample]}\t{length}\t{gtf}\n')
+                mapping = os.path.join(temp, f'{i}.txt')
+                with open(mapping, 'w') as fh:
+                    fh.write(f'{sample}\t{gtf}\n')
+                gene, transcript = [os.path.join(temp, f'{i}.{kind}.csv') for kind in ('gene', 'transcript')]
+                run([sys.executable, '-W', 'ignore::SyntaxWarning', prepde, '-i', mapping,
+                     '-l', str(length), '-g', gene, '-t', transcript])
+                matrices['gene_counts'].append(gene)
+                matrices['transcript_counts'].append(transcript)
+        # Complete all calls/merges before replacing any requested matrix.
+        for kind in mode_dirs.keys() & matrices.keys():
+            merge_count_matrices(matrices[kind], os.path.join(temp, kind + '.csv'))
+        for kind in mode_dirs.keys() & matrices.keys():
+            stem = 'gene' if kind == 'gene_counts' else 'transcript'
+            target = os.path.join(mode_dirs[kind], stem + '_count_matrix.csv')
+            os.replace(os.path.join(temp, kind + '.csv'), target)
+        os.replace(os.path.join(temp, 'read_lengths.tsv'), os.path.join(out_dir, 'prepDE_read_lengths.tsv'))
 
 # ---------- main ----------
 
@@ -67,12 +152,30 @@ def main():
                     help='Relax StringTie expression thresholds for low-depth samples: -f 0.01 -c 1. Does not change mode-specific options such as -L or -g.')
 
     ap.add_argument('--prepde-read-len', type=int, default=None,
-                    help='Optional average read length passed to prepDE.py -l. Leave unset to use prepDE default.')
+                    help='Explicit common short-read mean length; use per-sample lengths for Iso-Seq.')
+    ap.add_argument('--prepde-read-lengths', default=None,
+                    help='TSV with sample/mean_read_length (or sample/avg_len), or auto to measure all input reads. '
+                         'Means are rounded to the nearest integer for unchanged prepDE -l.')
+    ap.add_argument('--counts-only', action='store_true',
+                    help='Recount existing stringtie/<sample>/stringtie.gtf; do not align or run StringTie.')
     ap.add_argument('--sample-names', nargs='+', default=None,
                     help='Only process files whose derived sample name is in this list. '
                          'Default: all files found in --reads-dir.')
 
     args = ap.parse_args()
+    counting = args.transcript_counts or args.gene_counts
+    if args.counts_only and (args.map_only or not counting):
+        ap.error('--counts-only requires a count output and cannot use --map-only')
+    if args.counts_only and (args.transcript_fpkm or args.gene_fpkm or args.gene_tpm):
+        ap.error('--counts-only supports count outputs only')
+    if counting and not args.map_only:
+        if bool(args.prepde_read_lengths) == (args.prepde_read_len is not None):
+            ap.error('Count estimates require exactly one of --prepde-read-lengths or --prepde-read-len')
+        if args.prepde_read_len is not None and (args.mode == 'isoseq' or args.prepde_read_len < 1):
+            ap.error('Iso-Seq requires per-sample --prepde-read-lengths; lengths must be positive')
+    lengths = read_length_table(args.prepde_read_lengths) if args.prepde_read_lengths not in (None, 'auto') else {}
+    if lengths and args.sample_names and set(args.sample_names) - lengths.keys():
+        ap.error('Read-length table is missing requested samples')
 
     # STAR BAM sort creates (threads × outBAMsortingBinsN) temp files simultaneously.
     # With 128 threads the default 50 bins = 6400 files, exceeding the typical 1024 fd limit.
@@ -110,11 +213,11 @@ def main():
     else:
         tools.append(['STAR','--version'])
 
-    for tool in tools:
+    for tool in ([] if args.counts_only else tools):
         run_version(tool)
     print(flush=True)
 
-    if args.mode != 'isoseq':
+    if args.mode != 'isoseq' and not args.counts_only:
         star_index = os.path.join(args.out_dir, 'STAR_index')
         idx_file   = os.path.join(star_index, 'SAindex')
         if not os.path.exists(idx_file):
@@ -176,7 +279,18 @@ def main():
             print(f"Skipping {sample}: not in --sample-names list", flush=True)
             continue
 
+        if sample in samples:
+            ap.error(f'Duplicate sample name after filename normalization: {sample}')
         samples.append(sample)
+        if counting and not args.map_only:
+            if args.prepde_read_lengths == 'auto':
+                lengths[sample] = mean_read_length([r1, r2] if paired else [r1])
+            elif args.prepde_read_len is not None:
+                lengths[sample] = args.prepde_read_len
+            elif sample not in lengths:
+                ap.error(f'Read-length table is missing {sample}')
+        if args.counts_only:
+            continue
 
         # Use an underscore suffix to avoid STAR's ._STARpass1 naming that confuses MultiQC.
         pref = os.path.join(align_dir, sample + '_')
@@ -276,7 +390,9 @@ def main():
             run(f"sort -k1,1 {src} | cut -f1,9 > {out}", use_shell=True)
 
     # generate count matrices
-    if args.transcript_counts or args.gene_counts:
+    if counting and not args.map_only:
+        if not samples or (sample_filter and set(samples) != sample_filter):
+            ap.error('Missing requested read samples; refusing an incomplete count matrix')
         mapping_file = os.path.join(args.out_dir, 'prepDE_input.txt')
         with open(mapping_file, 'w') as fh:
             for sample in samples:
@@ -284,32 +400,17 @@ def main():
                 fh.write(f"{sample}\t{gtf_file}\n")
                 print('Mapping entry:', sample, '->', gtf_file, flush=True)
 
-        script_dir = os.path.dirname(os.path.abspath(__file__))
-        prepde_script = os.path.join(script_dir, 'prepDE.py')
-
-        prepde_cmd = ['python3', '-W', 'ignore::SyntaxWarning', prepde_script, '-i', mapping_file]
-
-        if args.prepde_read_len is not None:
-            prepde_cmd += ['-l', str(args.prepde_read_len)]
-
-        if args.gene_counts:
-            gene_matrix = os.path.join(mode_dirs['gene_counts'], 'gene_count_matrix.csv')
-            prepde_cmd += ['-g', gene_matrix]
-        if args.transcript_counts:
-            trans_matrix = os.path.join(mode_dirs['transcript_counts'], 'transcript_count_matrix.csv')
-            prepde_cmd += ['-t', trans_matrix]
-
-        print('Running prepDE command:', ' '.join(prepde_cmd), flush=True)
-
         try:
-            run(prepde_cmd)
-            print("Successfully generated count matrices", flush=True)
+            run_prepde(samples, stringtie_dir, lengths, mode_dirs, args.out_dir)
+            print("Successfully generated coverage-derived count estimates (not observed supporting reads)", flush=True)
 
             # create sorted copies
             if args.gene_counts:
+                gene_matrix = os.path.join(mode_dirs['gene_counts'], 'gene_count_matrix.csv')
                 sorted_gene_counts = os.path.join(mode_dirs['gene_counts'], 'gene_count_matrix.sorted.csv')
                 run(f"head -n1 {gene_matrix} > {sorted_gene_counts}; tail -n+2 {gene_matrix} | sort -t, -k1,1 >> {sorted_gene_counts}", use_shell=True)
             if args.transcript_counts:
+                trans_matrix = os.path.join(mode_dirs['transcript_counts'], 'transcript_count_matrix.csv')
                 sorted_trans_counts = os.path.join(mode_dirs['transcript_counts'], 'transcript_count_matrix.sorted.csv')
                 run(f"head -n1 {trans_matrix} > {sorted_trans_counts}; tail -n+2 {trans_matrix} | sort -t, -k1,1 >> {sorted_trans_counts}", use_shell=True)
 

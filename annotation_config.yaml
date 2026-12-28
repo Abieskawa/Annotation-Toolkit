@@ -1,0 +1,97 @@
+# annotation_config.yaml
+# Species/sample paths belong here; Snakefile contains no Japanese-eel constants.
+# GPU-gated FANTASIA and DeepTMHMM steps run only when common.gpu is enabled.
+# The log directory is created automatically when a real run starts.
+
+common:
+  working_dir: "/home/abieskawa/output"
+  output_dir: "japanese_eel"
+  gpu: 0
+  threads: 128
+  # Nuclear assembly. The mitochondrial FASTA is appended later before extraction.
+  input_genome: "/home/abieskawa/output/japanese_eel/00_start_annotation/JPeel6_5_renamed.fa"
+  out_prefix: "JPeel6_5"
+  # Must match the sample name/output directory defined in BRAKER4 samples.csv.
+  organism_name: "japanese_eel"
+  gene_name_prefix: "A_jap"
+
+logs:
+  log_dir: "/home/abieskawa/output/japanese_eel/logs"
+
+dfam:
+  query: "Anguilla japonica"
+  database: "/home/abieskawa/output/RepeatMasker_DB"
+  docker_image: "dfam/tetools:1.99"
+
+envs:
+  assembly_annotation: "assembly_annotation"
+  braker4: "braker4"
+  functional_annotation: "functional_annotation"
+  feelnc: "feelnc"
+  rna_analysis: "minimap2"
+  deeptmhmm: "deeptmhmm"
+
+structural_annotation:
+  # Empty raw_short_read_rnaseq skips Cutadapt and uses the processed directory.
+  raw_short_read_rnaseq: ""
+  trim:
+    SRR26245751_1: 10
+    SRR26245751_2: 10
+    SRR26245758_1: 10
+    SRR26245758_2: 10
+  # RNA_processing creates these directories when the corresponding steps run.
+  processed_short_read_rnaseq: "/home/abieskawa/output/japanese_eel/05_cleaned_RNA_illumina"
+  short_read_rnaseq_mapping: "/home/abieskawa/output/japanese_eel/05_short_RNA_mapping_star_2pass"
+  processed_long_read_rnaseq: "/home/abieskawa/output/japanese_eel/05_polish_IsoSeq/02_lordec_corrected_RNA_PacBio"
+  # Metadata for lncRNA_filter_evaluate.py: sample<TAB>read_type.
+  # This is not FEELnc/00_inputs/samples.tsv, which lists FASTQ paths.
+  lncrna_samples: "/home/abieskawa/output/japanese_eel/lncRNA_samples.tsv"
+  # prepDE estimates coverage-derived counts, not observed supporting molecules.
+  # auto measures every corrected IsoSeq record when counting is actually run.
+  longread_read_lengths: "auto"
+  # Whole-library trimmed-read means; rounded to integer for upstream prepDE -l.
+  shortread_read_lengths: "/home/abieskawa/output/japanese_eel/05_cleaned_RNA_illumina/RNA_seqkit_summary.tsv"
+  braker_dir: "/home/abieskawa/tools/BRAKER4"
+  braker_wd: "/home/abieskawa/output/japanese_eel/06_braker4"
+  # REMINDER: copy and edit both files for every new genome before BRAKER4.
+  braker_config: "config.ini"
+  braker_samples: "samples.csv"
+  braker_singularity_args: "-B /home"
+  Rfam_db: "/home/abieskawa/output/Rfam_db_v15_1"
+  lncRNA_eva_long_read_count_threshold: 2
+  lncRNA_eva_short_read_count_threshold: 5
+
+mitochondrial_annotation:
+  mitoz_outdir: "/home/abieskawa/output/japanese_eel/06_mitoz_adjusted"
+  # Intentionally remains 5.2: the 5.2 -> 6.5 update changed only the nuclear assembly.
+  mitoz_prefix: "JPeel5_2_mito_adjusted"
+
+circos:
+  # Required for draw_circos: set a chromosome ID-list file or an inline numeric range.
+  # List-file paths are relative to the project directory. Blank selections stop the rule.
+  # Set this separately for each genome; no chromosome count is assumed.
+  seqids: ""
+
+functional_annotation:
+  diamond_db: "/home/abieskawa/output/diamond_nr/nr.000-168.dmnd"
+  interproscan_executable: "interproscan.sh"
+  interproscan_java_memory: "1536g"
+
+  # Leave empty to evaluate an existing 10_kaas_nuclear_mito/query.ko.
+  kaas_result_url: ""
+
+  # Set fantasia_dir on the GPU machine. Before initialize/run, copy and edit
+  # the selected model YAML (for example config/ankh3_filter.yaml,
+  # config/prott5_full.yaml, or another model YAML) and keep model/layer consistent.
+  fantasia_dir: ""
+  fantasia_config: "config/prott5_full.yaml"
+  fantasia_work_dir: "13_FANTASIA_mito_nuclear"
+  fantasia_embeddings_url: "https://zenodo.org/records/17795871/files/BioData_Dec25_esm2_prott5_prostt5_ankh3_large_esm3c_Layer0.backup?download=1"
+  fantasia_device: "cuda"
+  fantasia_limit_per_entry: 1
+  fantasia_result_model: "prot-t5"
+  fantasia_result_layer: "layer_0"
+
+  # Set this to the CSV selected after the GPU run; evaluation itself is CPU-only.
+  fantasia_filtered_csv: "13_FANTASIA_mito_nuclear_filter/layer_0_merged_filter.csv"
+  fantasia_evaluation_outdir: "13_FANTASIA_mito_nuclear_filter"

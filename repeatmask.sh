@@ -72,11 +72,12 @@ log_file="${log_file:-repeatmask.log}"
 mkdir -p "$output_dir"
 
 genome_base="$(basename "$original_genome_abs")"
+output_genome_base="${file_tag}.fa"
 softmask_dir="$output_dir/03_SoftMask"
 
 # Idempotency guard
-if [[ -d "$softmask_dir" ]] && compgen -G "$softmask_dir/${genome_base}.*" > /dev/null; then
-  echo "Error: Genome '$genome_base' appears to have been processed already in '$softmask_dir'."
+if [[ -d "$softmask_dir" ]] && compgen -G "$softmask_dir/${output_genome_base}.*" > /dev/null; then
+  echo "Error: Output '$output_genome_base' appears to have been processed already in '$softmask_dir'."
   echo "Exiting to avoid overwriting records."
   exit 1
 fi
@@ -140,12 +141,13 @@ RepeatMasker -xsmall -gff -html -lib repeat_db.fa -pa "$threads" -dir . "$origin
 ##################################
 # 4) Move soft-masked results
 ##################################
-echo "Step 4: Moving soft-masked files for $genome_base to $softmask_dir" >> "$log_file"
+echo "Step 4: Moving soft-masked files for $genome_base to $softmask_dir as $output_genome_base.*" >> "$log_file"
 mkdir -p "$softmask_dir"
 
 for ext in cat.gz masked out out.gff out.html tbl; do
-  f="${genome_base}.${ext}"
-  [[ -e "$f" ]] && mv "$f" "$softmask_dir"/ >>"$log_file" 2>&1
+  src="${genome_base}.${ext}"
+  dest="$softmask_dir/${output_genome_base}.${ext}"
+  [[ -e "$src" ]] && mv "$src" "$dest" >>"$log_file" 2>&1
 done
 
 echo "All steps completed. See $log_file for details." >> "$log_file"
