@@ -5,11 +5,27 @@ Annotate a nuclear assembly with RNA and protein evidence, combine it with a mit
 - [Run the Snakemake pipeline](#run-the-snakemake-pipeline) for repeat masking through structural and functional annotation.
 - [Run individual scripts](#run-individual-scripts) to start from reads, an existing annotation, or completed search results.
 
+### Where to find a script
+
+| Directory | Use it for |
+| --- | --- |
+| [00_db_preparation](00_db_preparation/) | Build the NR, RepeatMasker and MitoZ databases and prepare protein evidence. |
+| [01_assembly_preparation](01_assembly_preparation/) | Check an assembly, select or rename scaffolds, and adjust the mitochondrial sequence origin. |
+| [02_genome_masking](02_genome_masking/) | Mask interspersed and tandem repeats and summarize repeat coverage. |
+| [03_rna_evidence](03_rna_evidence/) | Clean and map reads, quantify expression, and call or filter lncRNAs. |
+| [04_structural_annotation](04_structural_annotation/) | Classify tRNAs, add introns, and merge gene models into GFF. |
+| [05_functional_annotation](05_functional_annotation/) | Retrieve KAAS results, extract InterProScan annotations, and run DeepTMHMM. |
+| [06_annotation_qc](06_annotation_qc/) | Evaluate structural and functional annotations and assess proteomes with OMArk. |
+| [07_annotation_export](07_annotation_export/) | Export FASTA, GenBank and MOLAS browser files and format protein sequences. |
+| [08_visualization](08_visualization/) | Plot Circos tracks, telomeres, centromeres and overlap between annotation sources. |
+
+For existing project scripts that call `$TOOLKIT/<filename>`, add the directory from this table, for example `$TOOLKIT/02_genome_masking/repeatmask.sh`. The [Snakefile](Snakefile) and [configuration](annotation_config.yaml) are at the repository root.
+
 ## Run the Snakemake pipeline
 
 ### 1. Prepare the project and software
 
-Use a Linux host with Bash, Snakemake, Conda, Docker for TETools, and Singularity/Apptainer with Singularity-compatible commands for BRAKER4. The Snakefile mounts `common.working_dir` at `/output` and calls `/output/Annotation-Toolkit/repeatmask.sh` inside Docker. Put the checkout at `<working_dir>/Annotation-Toolkit` and keep the nuclear FASTA and logs under that same working directory. Use paths without spaces for the workflow.
+Use a Linux host with Bash, Snakemake, Conda, Docker for TETools, and Singularity/Apptainer with Singularity-compatible commands for BRAKER4. The Snakefile mounts `common.working_dir` at `/output` and calls `/output/Annotation-Toolkit/02_genome_masking/repeatmask.sh` inside Docker. Put the checkout at `<working_dir>/Annotation-Toolkit` and keep the nuclear FASTA and logs under that same working directory. Use paths without spaces for the workflow.
 
 For example, with the checkout already in place, start in its root and create a project-specific copy of the [configuration](annotation_config.yaml).
 
@@ -33,7 +49,7 @@ The YAML names existing environments. Prepare the tools for the stages you plan 
 | Merge, QC and FASTA export | Python with pandas, matplotlib and Biopython, the `bio gff` command, `gff3_QC`, BEDTools and gffread |
 | Functional annotation | DIAMOND with a taxonomy-enabled NR database, and InterProScan with its data and Java runtime |
 
-TRF looks for two executable helpers beside `trf_mask.sh`. Count estimation looks for StringTie's Python 3 prepDE script beside `run_rna_analysis.py`, under the local filename `prepDE.py`. Supply these upstream files in a fresh checkout. [splitMfasta.pl](https://github.com/Gaius-Augustus/Augustus/blob/487b12b40ec3b4940b6b07b72bbb443f011f1865/scripts/splitMfasta.pl) · [parseTrfOutput.py](https://github.com/gatech-genemark/BRAKER2-exp/blob/34e9d1dfd7228128968063f76b37d29c73a39efc/bin/trf-scripts/parseTrfOutput.py) · [prepDE.py3](https://github.com/gpertea/stringtie/blob/master/prepDE.py3)
+Place the executable TRF helpers `splitMfasta.pl` and `parseTrfOutput.py` in `02_genome_masking/`. For count estimation, install StringTie's Python 3 prepDE script as `03_rna_evidence/prepDE.py`. When upgrading an older checkout, move your local copies into these directories. The standalone `04_structural_annotation/rename_gtf.py` also expects the BRAKER helper `genome_anno.py` in its directory. [splitMfasta.pl](https://github.com/Gaius-Augustus/Augustus/blob/487b12b40ec3b4940b6b07b72bbb443f011f1865/scripts/splitMfasta.pl) · [parseTrfOutput.py](https://github.com/gatech-genemark/BRAKER2-exp/blob/34e9d1dfd7228128968063f76b37d29c73a39efc/bin/trf-scripts/parseTrfOutput.py) · [prepDE.py3](https://github.com/gpertea/stringtie/blob/master/prepDE.py3)
 
 ### 2. Edit the configuration for your genome
 
@@ -106,7 +122,7 @@ THREADS=16
 ### Check the assembly and prepare evidence
 
 ```bash
-python "$TOOLKIT/assembly_quality_check_v5.py" "$GENOME"
+python "$TOOLKIT/01_assembly_preparation/assembly_quality_check_v5.py" "$GENOME"
 ```
 
 For contamination screening, run FCS-adaptor and FCS-GX on the assembly, review their action reports, and recheck the assembly statistics after cleaning. For mitochondrial annotation, supply the appropriate genetic code to MitoZ. If a gene crosses the chosen origin, use `check_adjust_mito.py` to adjust the FASTA and repeat annotation on the adjusted sequence. [NCBI FCS](https://github.com/ncbi/fcs) · [MitoZ](https://github.com/linzhi2013/MitoZ)
@@ -114,7 +130,7 @@ For contamination screening, run FCS-adaptor and FCS-GX on the assembly, review 
 To prepare BRAKER protein evidence from an OrthoDB release, supply matching levels, species mapping and protein files. Change the example clade to match the organism.
 
 ```bash
-python "$TOOLKIT/extract_clade_proteins.py" --clade Mollusca \
+python "$TOOLKIT/00_db_preparation/extract_clade_proteins.py" --clade Mollusca \
   --levels odb12v0_levels.tab.gz --level2species odb12v0_level2species.tab.gz \
   --fasta odb12v0_aa_fasta.gz --speciesmap odb12v0_species.tab.gz \
   --report-species --output Mollusca.fa
@@ -130,30 +146,30 @@ TAXON="Anguilla japonica"
 docker run --rm -u "$(id -u):$(id -g)" \
   -v "$TOOLKIT:/toolkit:ro" -v "$PROJECT:/project" \
   -v "$RM_DB:/opt/RepeatMasker/Libraries:ro" -w /project dfam/tetools:1.99 \
-  bash /toolkit/repeatmask.sh -i /project/00_start_annotation/nuclear.fa \
+  bash /toolkit/02_genome_masking/repeatmask.sh -i /project/00_start_annotation/nuclear.fa \
   -o /project -l /opt/RepeatMasker/Libraries -s "$TAXON" -f "$PREFIX" -t "$THREADS"
-bash "$TOOLKIT/trf_mask.sh" -i "03_SoftMask/$PREFIX.fa.masked" -o 04_TRF_mask -t "$THREADS"
+bash "$TOOLKIT/02_genome_masking/trf_mask.sh" -i "03_SoftMask/$PREFIX.fa.masked" -o 04_TRF_mask -t "$THREADS"
 ```
 
 ### Trim and map RNA reads
 
-For paired Illumina reads named `gill_1.fastq.gz` and `gill_2.fastq.gz`, set the optional front-trim amounts in a two-column file using the read basenames (see [sample_trim.txt](sample_trim.txt)). To map already-cleaned reads, start at the Python command.
+For paired Illumina reads named `gill_1.fastq.gz` and `gill_2.fastq.gz`, set the optional front-trim amounts in a two-column file using the read basenames (see [sample_trim.txt](03_rna_evidence/sample_trim.txt)). To map already-cleaned reads, start at the Python command.
 
 ```bash
 mkdir -p "$READS"
-bash "$TOOLKIT/run_cutadapt.sh" -d "$PROJECT/05_raw_RNA" -o "$READS" \
+bash "$TOOLKIT/03_rna_evidence/run_cutadapt.sh" -d "$PROJECT/05_raw_RNA" -o "$READS" \
   -t "$THREADS" -f "$PROJECT/sample_trim.txt" -l 5 -q 20 -Q 20
-python "$TOOLKIT/run_rna_mapping.py" --mode short-read --genomepath "$GENOME" \
+python "$TOOLKIT/03_rna_evidence/run_rna_mapping.py" --mode short-read --genomepath "$GENOME" \
   --genomedir "$PROJECT/genome_star" --wd "$READS" \
   --out_dir "$PROJECT/05_short_RNA_mapping" --threads "$THREADS"
 ```
 
-Use the resulting `*_2pass_flag2.bam` files as paired-read evidence for BRAKER4. For an alternative Illumina trimmer, see [fastp_preprocessing.py](fastp_preprocessing.py).
+Use the resulting `*_2pass_flag2.bam` files as paired-read evidence for BRAKER4. For an alternative Illumina trimmer, see [fastp_preprocessing.py](03_rna_evidence/fastp_preprocessing.py).
 
 For Iso-Seq FASTQs, prepare a headerless TSV such as `isoseq1<TAB>gill<TAB>illumina1,illumina2`. Put the PacBio FASTQ and the matching `illumina1_1`/`illumina1_2` FASTQs (and other listed pairs) in the raw directory. Set `PRIMER5` and `PRIMER3` to the primers used for the library. The helper trims reads with Cutadapt. With `--run-lordec` it also writes `02_lordec_corrected_RNA_PacBio/*.lordec.corrected.fasta`.
 
 ```bash
-python "$TOOLKIT/isoseq_preprocess_polish.py" -s isoseq.tsv -r "$PROJECT/raw_isoseq" \
+python "$TOOLKIT/03_rna_evidence/isoseq_preprocess_polish.py" -s isoseq.tsv -r "$PROJECT/raw_isoseq" \
   -o "$PROJECT/05_polish_IsoSeq" -t "$THREADS" --primer5 "$PRIMER5" \
   --primer3 "$PRIMER3" --poly-a --min-len 50 --run-lordec
 ```
@@ -164,7 +180,7 @@ With a BRAKER GTF and cleaned paired FASTQs, run the FEELnc helper. It creates a
 
 ```bash
 BRAKER="$PROJECT/06_braker4/output/my_genome/results"
-python "$TOOLKIT/run_feelnc.py" --genome "$GENOME" --braker_gtf "$BRAKER/braker_utr.gtf" \
+python "$TOOLKIT/03_rna_evidence/run_feelnc.py" --genome "$GENOME" --braker_gtf "$BRAKER/braker_utr.gtf" \
   --fastq_dir "$READS" --out_dir "$PROJECT/06_ncRNA" \
   --prefix "${PREFIX}_FEELnc" --threads "$THREADS" --make_gff3
 ```
@@ -173,7 +189,7 @@ To filter those candidates using existing transcript count matrices, supply the 
 
 ```bash
 FEELNC="$PROJECT/06_ncRNA/FEELnc"
-python "$TOOLKIT/lncRNA_filter_evaluate.py" \
+python "$TOOLKIT/03_rna_evidence/lncRNA_filter_evaluate.py" \
   --gff3 "$FEELNC/05_final/${PREFIX}_FEELnc.lncRNA.gff3" \
   --samples lncRNA_samples.tsv --count-matrices longread_counts.csv shortread_counts.csv \
   --min-longread 2 --min-shortread 5 --agat-env assembly_annotation \
@@ -183,9 +199,9 @@ python "$TOOLKIT/lncRNA_filter_evaluate.py" \
 With a tRNAscan-SE GFF and the EukHighConfidenceFilter `.out` file, classify matched high-confidence loci as tRNAs and other matched loci as pseudogenes. Then add introns from exon gaps before merging.
 
 ```bash
-python "$TOOLKIT/trna_confidence_filter.py" -i trnascan.gff -c high_confidence.out \
+python "$TOOLKIT/04_structural_annotation/trna_confidence_filter.py" -i trnascan.gff -c high_confidence.out \
   -o trna_filtered -d .
-python "$TOOLKIT/add_introns_to_gff.py" -i trna_filtered.gff -o trna_introns.gff
+python "$TOOLKIT/04_structural_annotation/add_introns_to_gff.py" -i trna_filtered.gff -o trna_introns.gff
 ```
 
 ### Merge annotations, check them and export FASTAs
@@ -193,12 +209,12 @@ python "$TOOLKIT/add_introns_to_gff.py" -i trna_filtered.gff -o trna_introns.gff
 The following example combines BRAKER4 coding genes and filtered tRNAs on a nuclear assembly. Supply only the sources you have. For the complete nuclear and mitochondrial merge command, including Infernal, FEELnc and MitoZ inputs, see the `fix_merge_evaluate_gff` rule in the [Snakefile](Snakefile).
 
 ```bash
-python "$TOOLKIT/fix_merge_sort_gff.py" -I braker4 "$BRAKER/braker_utr.gff3" \
-  -I trnascan-se trna_introns.gff --csv "$TOOLKIT/Rfam_15_0.csv" \
+python "$TOOLKIT/04_structural_annotation/fix_merge_sort_gff.py" -I braker4 "$BRAKER/braker_utr.gff3" \
+  -I trnascan-se trna_introns.gff --csv "$TOOLKIT/04_structural_annotation/Rfam_15_0.csv" \
   --basename MySp --outdir 07_merge_gff
-python "$TOOLKIT/eva_annotation.py" structural -g 07_merge_gff/merged_fix.gff \
+python "$TOOLKIT/06_annotation_qc/eva_annotation.py" structural -g 07_merge_gff/merged_fix.gff \
   -f "$GENOME" -b "$PREFIX" -o 07_merge_gff
-python "$TOOLKIT/molas_fasta-intron-lowercase.py" -g "$GENOME" \
+python "$TOOLKIT/07_annotation_export/molas_fasta-intron-lowercase.py" -g "$GENOME" \
   -r 07_merge_gff/merged_fix.gff -p "$PREFIX" -a combined --nameprefix MySp \
   --pep_braker "$BRAKER/braker.aa" -d 08_FASTA
 ```
@@ -210,7 +226,7 @@ For a merged annotation containing mitochondrial features, use a reference FASTA
 To obtain gene and transcript count matrices from cleaned paired reads and a **GTF** guide, run the RNA analysis wrapper. `--prepde-read-lengths auto` measures each whole library and passes the rounded mean to prepDE. Counts are estimates derived from StringTie coverage. Use `--mode isoseq` for long reads. To recount existing `stringtie/<sample>/stringtie.gtf` files, point to the same output directory and add `--counts-only` with only count outputs selected.
 
 ```bash
-python "$TOOLKIT/run_rna_analysis.py" --mode short-read-RNA --reads-dir "$READS" \
+python "$TOOLKIT/03_rna_evidence/run_rna_analysis.py" --mode short-read-RNA --reads-dir "$READS" \
   --genome-fasta "$GENOME" --annotation "$BRAKER/braker_utr.gtf" \
   --out-dir "$PROJECT/quant" --threads "$THREADS" --prepde-read-lengths auto \
   --gene-counts --transcript-counts
@@ -222,9 +238,9 @@ To summarize existing searches, pass the peptide FASTA used for the search and t
 PEP="08_FASTA/${PREFIX}_combined_pep.fa"
 GFF=07_merge_gff/merged_fix.gff
 mkdir -p functional
-python "$TOOLKIT/eva_annotation.py" diamond-nr -p "$PEP" -d hits.tsv -g "$GFF" -o functional/nr
-python "$TOOLKIT/eva_annotation.py" interpro -p "$PEP" -i interproscan.tsv -g "$GFF" -o functional/ipr
-python "$TOOLKIT/eva_annotation.py" kaas query.ko functional -g "$GFF"
+python "$TOOLKIT/06_annotation_qc/eva_annotation.py" diamond-nr -p "$PEP" -d hits.tsv -g "$GFF" -o functional/nr
+python "$TOOLKIT/06_annotation_qc/eva_annotation.py" interpro -p "$PEP" -i interproscan.tsv -g "$GFF" -o functional/ipr
+python "$TOOLKIT/06_annotation_qc/eva_annotation.py" kaas query.ko functional -g "$GFF"
 ```
 
-Other standalone entry points include [assembly Circos plots](circos_from_multi_haps.py), [multi-mapped read overlap](lncRNA_braker_multimap_overlap.py), [MOLAS browser export](molas_genome_browser.py), and [GFF-to-GenBank conversion](gff2gbk.py). Run `python "$TOOLKIT/<script>.py" --help` for each one's inputs and options. For database maintenance, review the site-specific paths in the [RepeatMasker database example](update_repeatmasker_db_example.sh) and the [NR database build script](update_nr.sh) before use.
+Other standalone entry points include [assembly Circos plots](08_visualization/circos_from_multi_haps.py), [multi-mapped read overlap](03_rna_evidence/lncRNA_braker_multimap_overlap.py), [MOLAS browser export](07_annotation_export/molas_genome_browser.py), and [GFF-to-GenBank conversion](07_annotation_export/gff2gbk.py). Run `python "$TOOLKIT/<stage>/<script>.py" --help` for each one's inputs and options. For database maintenance, review the site-specific paths in the [RepeatMasker database example](00_db_preparation/update_repeatmasker_db_example.sh) and the [NR database build script](00_db_preparation/update_nr.sh) before use.

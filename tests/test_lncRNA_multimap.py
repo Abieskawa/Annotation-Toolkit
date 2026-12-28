@@ -2,10 +2,12 @@ import contextlib
 import io
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / '03_rna_evidence'))
 import lncRNA_braker_multimap_overlap as multimap
 
 

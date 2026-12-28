@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-source = Path(__file__).resolve().parents[1] / 'eva_annotation.py'
+source = Path(__file__).resolve().parents[1] / '06_annotation_qc' / 'eva_annotation.py'
 if len(sys.argv) > 1 and Path(sys.argv[1]).is_file():
     source = Path(sys.argv.pop(1))
 loader = importlib.machinery.SourceFileLoader('evaluator_under_test', str(source))

@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-spec = importlib.util.spec_from_file_location('eva_functional', Path(__file__).resolve().parents[1] / 'eva_annotation.py')
+spec = importlib.util.spec_from_file_location('eva_functional', Path(__file__).resolve().parents[1] / '06_annotation_qc' / 'eva_annotation.py')
 eva = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(eva)
 

@@ -16,13 +16,17 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
+RNA_DIR = ROOT / '03_rna_evidence'
+STRUCTURAL_DIR = ROOT / '04_structural_annotation'
+EXPORT_DIR = ROOT / '07_annotation_export'
+sys.path.insert(0, str(RNA_DIR))
+sys.path.insert(0, str(STRUCTURAL_DIR))
 import lncRNA_filter_evaluate as lnc
 import run_rna_analysis as rna
 
 
-def load(filename):
-    spec = importlib.util.spec_from_file_location(filename.replace('-', '_'), ROOT / filename)
+def load(path):
+    spec = importlib.util.spec_from_file_location(path.stem.replace('-', '_'), path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -59,7 +63,7 @@ class PipelineFixTests(unittest.TestCase):
             (reads / f'{sample}.lordec.corrected.fasta').write_text('>read\nACGT\n')
         lengths = self.root / 'lengths.tsv'
         lengths.write_text('sample\tmean_read_length\nA\t1500.4\nB\t750.5\n')
-        original = hashlib.sha256((ROOT / 'prepDE.py').read_bytes()).hexdigest()
+        original = hashlib.sha256((RNA_DIR / 'prepDE.py').read_bytes()).hexdigest()
         argv = ['run_rna_analysis.py', '--reads-dir', str(reads), '--genome-fasta', 'unused.fa',
                 '--annotation', 'guide.gtf', '--out-dir', str(self.root), '--mode', 'isoseq',
                 '--counts-only', '--gene-counts', '--transcript-counts',
@@ -70,7 +74,7 @@ class PipelineFixTests(unittest.TestCase):
             rna.main()
         commands = [c.args[0] for c in calls.call_args_list if isinstance(c.args[0], list)]
         self.assertEqual(len(commands), 2)
-        self.assertTrue(all(str(ROOT / 'prepDE.py') in cmd for cmd in commands))
+        self.assertTrue(all(str(RNA_DIR / 'prepDE.py') in cmd for cmd in commands))
         self.assertEqual([cmd[cmd.index('-l') + 1] for cmd in commands], ['1500', '751'])
         with (self.root / 'transcript_counts/transcript_count_matrix.csv').open() as fh:
             rows = list(csv.reader(fh))
@@ -81,7 +85,7 @@ class PipelineFixTests(unittest.TestCase):
             provenance = list(csv.DictReader(fh, delimiter='\t'))
         self.assertEqual([(r['mean_read_length'], r['prepDE_length']) for r in provenance],
                          [('1500.4', '1500'), ('750.5', '751')])
-        self.assertEqual(hashlib.sha256((ROOT / 'prepDE.py').read_bytes()).hexdigest(), original)
+        self.assertEqual(hashlib.sha256((RNA_DIR / 'prepDE.py').read_bytes()).hexdigest(), original)
 
     def test_failed_sample_leaves_previous_matrices_untouched(self):
         self.gtf('A')
@@ -137,7 +141,7 @@ class PipelineFixTests(unittest.TestCase):
                 lnc.merge_count_matrices([first, second], out)
 
     def test_trna_helper_preserves_legacy_rows_ids_and_strands(self):
-        module = load('add_introns_to_gff.py')
+        module = load(STRUCTURAL_DIR / 'add_introns_to_gff.py')
         for strand in ('+', '-'):
             gene = f'chr1\ttRNAscan-SE\ttRNA\t10\t100\t.\t{strand}\t.\tID=t;'
             exons = [f'chr1\ttRNAscan-SE\texon\t10\t40\t.\t{strand}\t.\tID=e1;Parent=t;',
@@ -151,7 +155,7 @@ class PipelineFixTests(unittest.TestCase):
                 self.assertEqual(module.process_lines([pseudo] + exons), [pseudo] + exons)
 
     def test_trna_helper_skips_overlapping_or_adjacent_exons(self):
-        module = load('add_introns_to_gff.py')
+        module = load(STRUCTURAL_DIR / 'add_introns_to_gff.py')
         for start in (35, 41):
             lines = ['chr1\tx\ttRNA\t10\t100\t.\t+\t.\tID=t;',
                      'chr1\tx\texon\t10\t40\t.\t+\t.\tID=e1;Parent=t;',
@@ -160,7 +164,7 @@ class PipelineFixTests(unittest.TestCase):
                 self.assertEqual(module.process_lines(lines), lines)
 
     def test_trna_introns_keep_coordinates_and_remapped_parent(self):
-        module = load('fix_merge_sort_gff.py')
+        module = load(STRUCTURAL_DIR / 'fix_merge_sort_gff.py')
         for parent_type in ('tRNA', 'pseudogene'):
             lines = [f'chr1\ttRNAscan-SE\t{parent_type}\t10\t100\t.\t-\t.\tID=chr1.trna8;',
                      'chr1\ttRNAscan-SE\texon\t10\t40\t.\t-\t.\tID=chr1.trna8.exon1;Parent=chr1.trna8;',
@@ -174,7 +178,7 @@ class PipelineFixTests(unittest.TestCase):
                 self.assertEqual(sum(r[2] == 'exon' for r in rows), 2)
 
     def test_lncrna_gff_introns_have_transcript_parents_and_strand_order(self):
-        module = load('fix_merge_sort_gff.py')
+        module = load(STRUCTURAL_DIR / 'fix_merge_sort_gff.py')
         for strand in ('+', '-'):
             lines = [f'chr1\tx\tgene\t1\t100\t.\t{strand}\t.\tID=g',
                      f'chr1\tx\tRNA\t1\t100\t.\t{strand}\t.\tID=t;Parent=g']
@@ -194,7 +198,7 @@ class PipelineFixTests(unittest.TestCase):
                 self.assertEqual(sum('\tlnc_RNA\t' in r for r in result), 1)
 
     def test_lncrna_gff_preserves_existing_introns_and_is_idempotent(self):
-        module = load('fix_merge_sort_gff.py')
+        module = load(STRUCTURAL_DIR / 'fix_merge_sort_gff.py')
         lines = ['chr1\tx\tgene\t1\t100\t.\t+\t.\tID=g',
                  'chr1\tx\tlnc_RNA\t1\t100\t.\t+\t.\tID=t;Parent=g',
                  'chr1\tx\texon\t1\t20\t.\t+\t.\tID=e1;Parent=t',
@@ -211,7 +215,7 @@ class PipelineFixTests(unittest.TestCase):
         self.assertEqual(module.fix_lncrna(once, args), once)
 
     def test_lncrna_gff_infers_per_isoform_and_rejects_incompatible_exons(self):
-        module = load('fix_merge_sort_gff.py')
+        module = load(STRUCTURAL_DIR / 'fix_merge_sort_gff.py')
         lines = ['chr1\tx\tgene\t1\t100\t.\t+\t.\tID=g']
         lines += [f'chr1\tx\tlnc_RNA\t1\t100\t.\t+\t.\tID=t{i};Parent=g' for i in (1, 2, 3)]
         lines += ['chr1\tx\texon\t1\t20\t.\t+\t.\tID=shared;Parent=t1,t2',
@@ -239,7 +243,7 @@ class PipelineFixTests(unittest.TestCase):
         bed = self.root / 'trans.bed'
         stderr = io.StringIO()
         with contextlib.redirect_stderr(stderr):
-            load('molas_fasta-intron-lowercase.py').extract_bed_from_gff(gff, ['transcript'], {'transcript': bed})
+            load(EXPORT_DIR / 'molas_fasta-intron-lowercase.py').extract_bed_from_gff(gff, ['transcript'], {'transcript': bed})
         self.assertEqual(stderr.getvalue(), '')
         self.assertEqual(bed.read_text(), 'chr1\t0\t100\tt\t.\t+\n')
         self.assertEqual(gff.read_text(), text)
@@ -257,7 +261,7 @@ class PipelineFixTests(unittest.TestCase):
                        'chr1\tx\tfive_prime_UTR\t1\t8\t.\t+\t.\tID=u5;Parent=t1,t2\n'
                        'chr1\tx\tthree_prime_UTR\t90\t100\t.\t+\t.\tID=u3;Parent=t1,t2\n')
         beds = {kind: self.root / f'{kind}.bed' for kind in ('transcript', 'intron', 'utr')}
-        load('molas_fasta-intron-lowercase.py').extract_bed_from_gff(gff, list(beds), beds)
+        load(EXPORT_DIR / 'molas_fasta-intron-lowercase.py').extract_bed_from_gff(gff, list(beds), beds)
         transcripts = [line.split('\t') for line in beds['transcript'].read_text().splitlines()]
         self.assertEqual({r[3] for r in transcripts}, {'t1', 't2'})
         self.assertTrue(all(r[1:3] == ['0', '100'] for r in transcripts))
@@ -285,15 +289,15 @@ class PipelineFixTests(unittest.TestCase):
             span = genome[start - 1:end]
             masked = span[:4].lower() + span[4:8] + span[8:16].lower() + span[16:20] + span[20:].lower()
             expected[name] = masked if strand == '+' else masked.translate(str.maketrans('ACGTacgt', 'TGCAtgca'))[::-1]
-        prepared = load('add_introns_to_gff.py').add_introns(lines, ('mrna', 'lnc_rna'))
+        prepared = load(STRUCTURAL_DIR / 'add_introns_to_gff.py').add_introns(lines, ('mrna', 'lnc_rna'))
         (self.root / 'input.gff').write_text('##gff-version 3\n' + '\n'.join(prepared) + '\n')
         tool_env = Path(sys.executable).parent
-        result = subprocess.run([sys.executable, str(ROOT / 'molas_fasta-intron-lowercase.py'),
+        result = subprocess.run([sys.executable, str(EXPORT_DIR / 'molas_fasta-intron-lowercase.py'),
                                  '-g', 'genome.fa', '-r', 'input.gff', '-p', 'fixture', '-a', 'case', '-d', 'output'],
                                 cwd=self.root, env={**os.environ, 'PATH': str(tool_env) + os.pathsep + os.environ['PATH']},
                                 capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        module = load('molas_fasta-intron-lowercase.py')
+        module = load(EXPORT_DIR / 'molas_fasta-intron-lowercase.py')
         with (self.root / 'output/fixture_case_trans.fa').open() as handle:
             records = module.SeqIO.to_dict(module.SeqIO.parse(handle, 'fasta'))
         self.assertEqual({k: str(v.seq) for k, v in records.items()}, expected)
@@ -301,7 +305,7 @@ class PipelineFixTests(unittest.TestCase):
         self.assertEqual((self.root / 'genome.fa').read_text(), '>chr1\n' + genome + '\n')
 
     def test_paired_mapping_filter_is_preserved_in_both_wrappers(self):
-        module = load('run_rna_mapping.py')
+        module = load(RNA_DIR / 'run_rna_mapping.py')
         reads = self.root / 'reads'
         reads.mkdir()
         for mate in (1, 2):
@@ -329,8 +333,7 @@ class PipelineFixTests(unittest.TestCase):
 
     def test_trf_stops_when_splitter_fails(self):
         # Exercise the real shell driver, with only external executables replaced.
-        for name in ('trf_mask.sh', 'splitMfasta.pl', 'parseTrfOutput.py'):
-            shutil.copy2(ROOT / name, self.root / name)
+        shutil.copy2(ROOT / '02_genome_masking' / 'trf_mask.sh', self.root / 'trf_mask.sh')
         (self.root / 'splitMfasta.pl').write_text('#!/bin/sh\nexit 7\n')
         (self.root / 'parseTrfOutput.py').write_text('#!/bin/sh\necho usage\n')
         for name in ('splitMfasta.pl', 'parseTrfOutput.py'):

@@ -403,7 +403,7 @@ def main():
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=r"""
 Japanese-eel example (run from /home/abieskawa/output/japanese_eel):
-  conda run -n assembly_annotation python /home/abieskawa/output/Annotation-Toolkit/gff2gbk.py \
+  conda run -n assembly_annotation python "$TOOLKIT/07_annotation_export/gff2gbk.py" \
     06_mitoz_adjusted/JPeel5_2_mito_adjusted.fa \
     06_mitoz_adjusted/mitoz.JPeel5_2_mito_adjusted.fa.result/mitoz_JPeel5_2_mito_adjusted.fa_mitoscaf.fa.gbf \
     06_mitoz_adjusted/JPeel6_5_mito.gbk \

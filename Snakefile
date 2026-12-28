@@ -121,7 +121,7 @@ rule dfam_softmasking:
             -v "{params.database}:/opt/RepeatMasker/Libraries" \
             -w /output \
             {params.image} \
-            /output/Annotation-Toolkit/repeatmask.sh \
+            /output/Annotation-Toolkit/02_genome_masking/repeatmask.sh \
             -i "{params.container_input_genome}" \
             -o "/output/{params.output_dir}" \
             -t "{threads}" \
@@ -145,7 +145,7 @@ rule dfam_softmasking:
         DB_N=$(grep -c '^>' 02_RepeatMasker/repeat_db.fa)
         echo "RepeatModeler=$RM_N Dfam=$DFAM_N RepBase=$RB_N repeat_db=$DB_N expected=$((RM_N+DFAM_N+RB_N))"
 
-        bash -c 'time "{SNAKEFILE_DIR}/trf_mask.sh" \
+        bash -c 'time "{SNAKEFILE_DIR}/02_genome_masking/trf_mask.sh" \
             -i "03_SoftMask/{params.out_prefix}.fa.masked" \
             -o 04_TRF_mask -t "{threads}" \
             > "{params.log_dir}/run_trf_mask.log" 2>&1' \
@@ -153,7 +153,7 @@ rule dfam_softmasking:
 
         echo "Summary of masked regions"
 
-        python {SNAKEFILE_DIR}/eva_genome_masked.py \
+        python {SNAKEFILE_DIR}/02_genome_masking/eva_genome_masked.py \
             -i "04_TRF_mask/{params.out_prefix}_TRF.combined.masked.fa" \
             -o 04_TRF_mask/
 
@@ -172,7 +172,7 @@ rule dfam_softmasking:
             "/data/03_SoftMask/{params.out_prefix}.fa.out" \
             > {params.out_prefix}.buildSummary.totalLen.tbl
 
-        python {SNAKEFILE_DIR}/summarize_buildSummary.py \
+        python {SNAKEFILE_DIR}/02_genome_masking/summarize_buildSummary.py \
             "{params.out_prefix}.buildSummary.totalLen.tbl" \
             > "{params.out_prefix}_summarize_buildSummary.txt"
         touch "{output.done}"
@@ -218,7 +218,7 @@ rule RNA_processing:
 
             shell(
                 """
-                bash {SNAKEFILE_DIR}/run_cutadapt.sh \
+                bash {SNAKEFILE_DIR}/03_rna_evidence/run_cutadapt.sh \
                     -o {params.processed_rna:q} \
                     -d {params.raw_rna:q} \
                     -f {params.trim_file:q} \
@@ -235,7 +235,7 @@ rule RNA_processing:
         # --------------------------------------------------
         shell(
             """
-            python {SNAKEFILE_DIR}/run_rna_mapping.py \
+            python {SNAKEFILE_DIR}/03_rna_evidence/run_rna_mapping.py \
                 --mode short-read \
                 --genomepath {params.genome:q} \
                 --genomedir {params.genome_dir:q} \
@@ -348,14 +348,14 @@ rule structural_annotation:
             --output . \
             --prefix "{params.out_prefix}_tRNA_filter"
 
-        python {SNAKEFILE_DIR}/trna_confidence_filter.py \
+        python {SNAKEFILE_DIR}/04_structural_annotation/trna_confidence_filter.py \
             -i "{params.out_prefix}_tRNAscan.gff" \
             -c "{params.out_prefix}_tRNA_filter.out" \
             -o "{params.out_prefix}_tRNAscan_filter" \
             -d . \
             -v > "{params.log_dir}/trna_confidence_filter.log"
 
-        python {SNAKEFILE_DIR}/add_introns_to_gff.py \
+        python {SNAKEFILE_DIR}/04_structural_annotation/add_introns_to_gff.py \
             -i "{params.out_prefix}_tRNAscan_filter.gff" \
             -o "{params.out_prefix}_filter_tRNAscan_add_intron.gff"
 
@@ -394,7 +394,7 @@ rule structural_annotation:
             -o "{params.braker_wd}/output/{params.organism_name}/results/braker_utr.gff3"
 
         conda activate "{params.feelnc_env}"
-        python {SNAKEFILE_DIR}/run_feelnc.py \
+        python {SNAKEFILE_DIR}/03_rna_evidence/run_feelnc.py \
             --genome "{params.input_genome}" \
             --braker_gtf "{params.braker_wd}/output/{params.organism_name}/results/braker_utr.gtf" \
             --fastq_dir "{params.processed_short_read_rnaseq}" \
@@ -406,7 +406,7 @@ rule structural_annotation:
 
         cd FEELnc
 
-        python {SNAKEFILE_DIR}/lncRNA_filter_evaluate.py \
+        python {SNAKEFILE_DIR}/03_rna_evidence/lncRNA_filter_evaluate.py \
             --gff3 "05_final/{params.out_prefix}_FEELnc.lncRNA.gff3" \
             --braker-gff3 "{params.braker_wd}/output/{params.organism_name}/results/braker_utr.gff3" \
             --samples "{params.lncrna_samples}" \
@@ -424,7 +424,7 @@ rule structural_annotation:
             --min-shortread {params.lncRNA_eva_short_read_count_threshold} \
             > "{params.log_dir}/lncRNA_filter.log" 2>&1
 
-        python {SNAKEFILE_DIR}/lncRNA_braker_multimap_overlap.py \
+        python {SNAKEFILE_DIR}/03_rna_evidence/lncRNA_braker_multimap_overlap.py \
             --compare-gtf "06_clean/{params.out_prefix}.compare_clean_lncRNA_or_support_braker.gtf" \
             --genome-fasta "{params.input_genome}" \
             --star-index-dir "06_clean/{params.out_prefix}_mapping_compare_clean_lncRNA_or_support_braker/STAR_index" \
@@ -492,7 +492,7 @@ rule fix_merge_evaluate_gff:
             "{params.mitoz_outdir}/mitoz.{params.mitoz_prefix}.fa.result/mitoz_{params.mitoz_prefix}.fa_mitoscaf.fa.gbf" < /dev/null \
             > "{params.mitoz_outdir}/{params.out_prefix}_mito_adjusted.gff"
 
-        python {SNAKEFILE_DIR}/fix_merge_sort_gff.py \
+        python {SNAKEFILE_DIR}/04_structural_annotation/fix_merge_sort_gff.py \
             -I infernal "06_ncRNA/cmscan/{params.out_prefix}.tblout" \
             --source cmscan \
             -I trnascan-se "06_ncRNA/tRNAscan-SE/{params.out_prefix}_filter_tRNAscan_add_intron.gff" \
@@ -507,7 +507,7 @@ rule fix_merge_evaluate_gff:
             --gb-source MitoZ \
             --gbf "{params.mitoz_outdir}/mitoz.{params.mitoz_prefix}.fa.result/mitoz_{params.mitoz_prefix}.fa_mitoscaf.fa.gbf"
 
-        python {SNAKEFILE_DIR}/eva_annotation.py structural \
+        python {SNAKEFILE_DIR}/06_annotation_qc/eva_annotation.py structural \
             -g 07_merge_gff/merged_fix.gff \
             -f "00_start_annotation/{params.out_prefix}_mito.fa" \
             -b "{params.out_prefix}" \
@@ -516,7 +516,7 @@ rule fix_merge_evaluate_gff:
             > "{params.log_dir}/run_eva_combined.log" 2>&1
 
         mkdir -p 08_FASTA
-        python {SNAKEFILE_DIR}/molas_fasta-intron-lowercase.py \
+        python {SNAKEFILE_DIR}/07_annotation_export/molas_fasta-intron-lowercase.py \
             -g "00_start_annotation/{params.out_prefix}_mito.fa" \
             -r 07_merge_gff/merged_fix.gff \
             -p "{params.out_prefix}_mito_nuclear" \
@@ -550,7 +550,7 @@ rule draw_circos:
 
         cd "{params.working_dir}/{params.output_dir}"
 
-        python {SNAKEFILE_DIR}/circos_from_multi_haps.py \
+        python {SNAKEFILE_DIR}/08_visualization/circos_from_multi_haps.py \
             --A_seqids "$circos_seqids" \
             --A_fasta "{params.working_dir}/{params.output_dir}/00_start_annotation/{params.out_prefix}_mito.fa" \
             --A_gff "{params.working_dir}/{params.output_dir}/07_merge_gff/merged_fix.gff" \
@@ -610,7 +610,7 @@ rule functional_annotation1:
             --threads {threads} \
             > "{params.log_dir}/run_diamond_blastp.log" 2>&1
 
-        python {SNAKEFILE_DIR}/eva_annotation.py diamond-nr \
+        python {SNAKEFILE_DIR}/06_annotation_qc/eva_annotation.py diamond-nr \
             -p "08_FASTA/{params.out_prefix}_mito_nuclear_combined_pep.fa" \
             -d "11_diamond_blastp_mito_nuclear/{params.out_prefix}_diamond.tsv" \
             -o "11_diamond_blastp_mito_nuclear/{params.out_prefix}"
@@ -626,7 +626,7 @@ rule functional_annotation1:
             -cpu {threads}' \
             > run_interproscan.log 2>&1
 
-        python {SNAKEFILE_DIR}/eva_annotation.py interpro \
+        python {SNAKEFILE_DIR}/06_annotation_qc/eva_annotation.py interpro \
             -p "08_FASTA/{params.out_prefix}_mito_nuclear_combined_pep.fa" \
             -i 12_interproscan_mito_nulcear/interproscan_result.tsv \
             -o "12_interproscan_mito_nulcear/{params.out_prefix}"
@@ -652,7 +652,7 @@ rule kaas_annotation:
         cd "{params.outdir}"
 
         if [[ -n "{params.result_url}" ]]; then
-            python3 {SNAKEFILE_DIR}/downloadkaas.py "{params.result_url}" > "{params.log_dir}/download_KAAS.log" 2>&1
+            python3 {SNAKEFILE_DIR}/05_functional_annotation/downloadkaas.py "{params.result_url}" > "{params.log_dir}/download_KAAS.log" 2>&1
         fi
 
         if [[ ! -s query.ko ]]; then
@@ -660,7 +660,7 @@ rule kaas_annotation:
             exit 1
         fi
 
-        python {SNAKEFILE_DIR}/eva_annotation.py kaas query.ko .
+        python {SNAKEFILE_DIR}/06_annotation_qc/eva_annotation.py kaas query.ko .
         """
 
 
@@ -778,7 +778,7 @@ rule fantasia_evaluate:
         source "$(conda info --base)/etc/profile.d/conda.sh"
         conda activate "{params.assembly_annotation}"
         mkdir -p "{params.outdir}"
-        python {SNAKEFILE_DIR}/eva_annotation.py fantasia -p "{params.peptide}" -c "{params.filtered_csv}" -g "{params.gff}" --outdir "{params.outdir}" -o "{params.out_prefix}"
+        python {SNAKEFILE_DIR}/06_annotation_qc/eva_annotation.py fantasia -p "{params.peptide}" -c "{params.filtered_csv}" -g "{params.gff}" --outdir "{params.outdir}" -o "{params.out_prefix}"
         """
 
 
@@ -801,7 +801,7 @@ rule DeepTMHMM:
         if [[ "{params.gpu}" == "1" || "{params.gpu}" == "true" || "{params.gpu}" == "True" ]]; then
             cd "{params.working_dir}/{params.output_dir}"
             mkdir -p 09_deeptmhmm_mito_nuclear
-            python {SNAKEFILE_DIR}/run_deeptmhmm.py \
+            python {SNAKEFILE_DIR}/05_functional_annotation/run_deeptmhmm.py \
                 "08_FASTA/{params.out_prefix}_mito_nuclear_combined_pep.fa" \
                 09_deeptmhmm_mito_nuclear \
                 "{params.out_prefix}" \
@@ -828,7 +828,7 @@ rule venn_diagram:
     shell:
         """
         cd "{params.working_dir}/{params.output_dir}"
-        {SNAKEFILE_DIR}/vennplot.r \
+        {SNAKEFILE_DIR}/08_visualization/vennplot.r \
             -i FANTASIA "{params.fantasia_gene_go}" \
             -i GO "12_interproscan_mito_nulcear/{params.out_prefix}_annotated_gene_go.tsv" \
             -i IPR "12_interproscan_mito_nulcear/{params.out_prefix}_annotated_protein_ipr.tsv" \
