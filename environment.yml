@@ -1,0 +1,40 @@
+name: assembly_annotation
+channels:
+  - conda-forge
+  - bioconda
+  - nodefaults
+dependencies:
+  # Launch Snakemake here. Some rules also run Python or Cutadapt directly.
+  - python=3.11
+  - snakemake-minimal>=9,<10
+  - cutadapt>=4.4
+  - fastp
+  - lordec
+  - trf
+  - parallel
+  - bedtools
+  - seqkit
+  - star
+  - samtools
+  - minimap2
+  - stringtie
+  - trnascan-se>=2
+  - infernal
+  - agat
+  - gffread
+  - bio=1.7.1
+  - biopython
+  - numpy
+  - pandas>=2,<3
+  - matplotlib-base
+  - interproscan=5.59_91.0
+  - pycirclize
+  - r-ggplot2
+  - r-ggpolypath
+  - r-venn
+  # Older builds lack an R version constraint and cannot load in modern R.
+  - bioconductor-xvector>=0.42
+  - bioconductor-biostrings>=2.70
+  - pip
+  - pip:
+      - gff3tool==2.1.0

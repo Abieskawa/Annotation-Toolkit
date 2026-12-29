@@ -1,0 +1,11 @@
+# Use CONDA_CHANNEL_PRIORITY=flexible for FEELnc's Perl 5.26 dependencies.
+name: feelnc
+channels:
+  - conda-forge
+  - bioconda
+  - nodefaults
+dependencies:
+  - python>=3.7
+  - feelnc=0.2
+  - fasta_ushuffle
+  - r-base

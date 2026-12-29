@@ -1,0 +1,11 @@
+name: minimap2
+channels:
+  - conda-forge
+  - bioconda
+  - nodefaults
+dependencies:
+  - python=3.11
+  - minimap2
+  - star
+  - samtools>=1.13
+  - stringtie>=2.2

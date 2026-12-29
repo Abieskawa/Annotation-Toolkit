@@ -1,0 +1,11 @@
+name: functional_annotation
+channels:
+  - conda-forge
+  - bioconda
+  - nodefaults
+dependencies:
+  - python=3.11
+  - diamond>=2.1.9
+  - blast
+  - pandas>=2,<3
+  - matplotlib-base
